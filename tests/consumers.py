@@ -1,0 +1,78 @@
+"""Live configuration consumers, all file and service operations private."""
+import base64
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from protocol import extract, SETUP
+
+
+class Consumers(unittest.TestCase):
+    def run_shell(self, names, body):
+        with tempfile.TemporaryDirectory(prefix='ss2022-consumers-') as directory:
+            root = Path(directory)
+            fixture = root/'fixture.sh'
+            functions = '\n'.join(extract(name) for name in names)
+            fixture.write_text(SETUP+'\n'+functions+r'''
+chown() { :; }
+systemctl() { printf 'UNEXPECTED systemctl\n' >&2; exit 99; }
+kill() { exit 99; }; pkill() { exit 99; }; pgrep() { exit 99; }
+apt-get() { exit 99; }; yum() { exit 99; }; curl() { exit 99; }
+check_port_available() { printf '%s\n' "$*" >> "$PWD/ports"; }
+'''+'\n'+body)
+            subprocess.run(['bash', '-n', str(fixture)], check=True)
+            result = subprocess.run(['bash', str(fixture)], cwd=root, text=True,
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+            return result
+
+    def test_real_generation_and_modification_switch_both_directions(self):
+        names = ['generate_config', 'write_config', 'validate_port', 'get_key_bytes',
+                 'decode_base64', 'validate_password', 'validate_config_values',
+                 'validate_existing_password', 'validate_existing_config_values',
+                 'load_config', 'do_modify_config']
+        self.run_shell(names, r'''
+key=AAAAAAAAAAAAAAAAAAAAAA==
+generate_config 65535 "$key" 2022-blake3-aes-128-gcm
+jq '.custom={keep:true}|.dns="1.1.1.1"' "$CONFIG_PATH" > added
+mv added "$CONFIG_PATH"
+backup_install_state() { :; }
+view_config() { :; }
+manage_service() { touch wrongly-started; }
+read() {
+ if [[ "$*" = *' -p '* ]]; then
+  case "${!#}" in method_choice) method_choice="$METHOD";; new_port) new_port='';; new_password_input) new_password_input='';; *) exit 99;; esac
+ else builtin read "$@"; fi
+}
+for METHOD in 2 1; do
+ do_modify_config
+ jq -e '.server_port==65535 and .custom.keep==true and .dns=="1.1.1.1"' "$CONFIG_PATH" >/dev/null
+ method=$(jq -r .method "$CONFIG_PATH")
+ password=$(jq -r .password "$CONFIG_PATH")
+ [[ "$method" = 2022-blake3-aes-128-gcm && "$METHOD" = 1 || "$method" = 2022-blake3-chacha20-poly1305 && "$METHOD" = 2 ]]
+ validate_password "$password" "$(get_key_bytes "$method")"
+done
+METHOD=''
+cp "$CONFIG_PATH" unchanged
+do_modify_config
+cmp unchanged "$CONFIG_PATH"
+[[ ! -e wrongly-started && $(cat ports) = 65535 ]]
+''')
+
+    def test_state_query_control_and_partial_output_failure(self):
+        self.run_shell(['service_active_state'], r'''
+for reply in active inactive failed; do
+ systemctl() { printf 'ActiveState=%s\n' "$reply"; }
+ result=$(service_active_state)
+ if [[ "$reply" = active ]]; then [[ "$result" = true ]]; else [[ "$result" = false ]]; fi
+done
+systemctl() { printf 'ActiveState=inactive\n'; return 1; }
+if service_active_state; then exit 80; fi
+systemctl() { printf 'ActiveState=inactive\nActiveState=active\n'; }
+if service_active_state; then exit 80; fi
+''')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

@@ -7,7 +7,7 @@
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.11.19"
+readonly SCRIPT_VERSION="26.11.22"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -55,14 +55,23 @@ cleanup() {
 }
 
 cleanup_uninstall_residue() {
-    # 清理中断操作可能留下的临时目录、原子替换文件和 systemd drop-in。
+    # 本次原子替换的暂存文件由创建者清理，前缀不代表其他文件的所有权。
     # 不删除其他会话或回滚失败留下的恢复目录。
-    find /usr/local/bin -maxdepth 1 -type f -user root -name 'ss-rust.new.*' -delete || return 1
     rm -rf /etc/systemd/system/ss-rust.service.d /run/ss-rust || return 1
 }
 
 BACKUP_ACTIVE=false
 INSTALL_COMMITTED=false
+
+service_active_state() {
+    local state
+    state=$(systemctl show ss-rust --property=ActiveState 2>/dev/null) || return 1
+    case "$state" in
+        ActiveState=active) printf 'true\n' ;;
+        ActiveState=inactive|ActiveState=failed) printf 'false\n' ;;
+        *) return 1 ;;
+    esac
+}
 
 restore_install_state() {
     [[ "$BACKUP_ACTIVE" == true ]] || return 0
@@ -112,7 +121,7 @@ restore_install_state() {
         fi
         if [[ "$failed" = false && ( -f "${TMP_DIR}/old-service" || -L "${TMP_DIR}/old-service" ) ]]; then
             if [[ -f "${TMP_DIR}/was-active" ]]; then
-                systemctl restart ss-rust && systemctl is-active --quiet ss-rust || failed=true
+                if ! systemctl restart ss-rust || ! wait_service_stable; then failed=true; fi
             else
                 systemctl stop ss-rust || failed=true
             fi
@@ -148,6 +157,8 @@ backup_install_state() {
     if [[ -f "${TMP_DIR}/KEEP" ]]; then
         error "有未恢复的备份，请先处理: $TMP_DIR"
     fi
+    local was_active
+    was_active=$(service_active_state) || error "无法确认服务运行状态，未修改安装或快照。"
     mkdir -p "$TMP_DIR" || error "创建临时目录失败。"
     rm -f "${TMP_DIR}/old-"{binary,version,config,service} "${TMP_DIR}/was-"{active,enabled,enabled-runtime,disabled} \
         "${TMP_DIR}/had-no-install-dir" || error "清理旧快照失败。"
@@ -158,7 +169,7 @@ backup_install_state() {
     if [[ -f "$VERSION_FILE" || -L "$VERSION_FILE" ]]; then cp -pP "$VERSION_FILE" "${TMP_DIR}/old-version" || error "备份版本文件失败，已中止操作。"; fi
     if [[ -f "$CONFIG_PATH" || -L "$CONFIG_PATH" ]]; then cp -pP "$CONFIG_PATH" "${TMP_DIR}/old-config" || error "备份配置文件失败，已中止操作。"; fi
     if [[ -f "$SYSTEMD_SERVICE_FILE" || -L "$SYSTEMD_SERVICE_FILE" ]]; then cp -pP "$SYSTEMD_SERVICE_FILE" "${TMP_DIR}/old-service" || error "备份服务文件失败，已中止操作。"; fi
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ss-rust 2>/dev/null; then
+    if [[ "$was_active" == true ]]; then
         : > "${TMP_DIR}/was-active" || error "保存服务状态失败。"
     fi
     if [[ -f "$SYSTEMD_SERVICE_FILE" ]] && command -v systemctl >/dev/null 2>&1; then
@@ -438,13 +449,11 @@ validate_ipv6() {
 }
 
 get_public_ip() {
-    # 优先使用缓存的公网地址，避免每次查看配置都发起网络请求
-    local cached_ip=""
-    if [[ -f "${INSTALL_DIR}/.public-ip" ]]; then
-        # 缓存超过 1 天则刷新，避免 VPS 公网 IP 变更后长期显示旧地址
-        if [[ -z "$(find "${INSTALL_DIR}/.public-ip" -mmin +1440 2>/dev/null)" ]]; then
-            cached_ip=$(<"${INSTALL_DIR}/.public-ip")
-        fi
+    local cached_ip="" cache_file="${INSTALL_DIR}/.public-ip" staged ip service family
+    # 缓存可选；不读取链接，不把失败的时间查询当成新鲜缓存。
+    if [[ ! -L "$cache_file" && -f "$cache_file" && -r "$cache_file" &&
+          -n "$(find "$cache_file" -mmin -1440 -print 2>/dev/null)" ]]; then
+        cached_ip=$(<"$cache_file") || cached_ip=""
     fi
     if validate_ipv4 "$cached_ip" || { [[ "$cached_ip" == \[*\] ]] && validate_ipv6 "${cached_ip:1:${#cached_ip}-2}"; }; then
         echo "$cached_ip"
@@ -452,34 +461,25 @@ get_public_ip() {
     fi
 
     info "正在查询公网IP地址..."
-    local ip=""
-    local ipv4_services=("https://api.ipify.org" "https://ip.sb")
-    local ipv6_services=("https://api6.ipify.org" "https://ipv6.ip.sb")
-    
-    # 优先尝试获取 IPv4
-    for service in "${ipv4_services[@]}"; do
-        if ip=$(safe_curl "$service" | tr -d '[:space:]'); then
-            if validate_ipv4 "$ip"; then
-                echo "$ip"
-                { [[ -d "${INSTALL_DIR}" ]] && printf '%s\n' "$ip" 2>/dev/null > "${INSTALL_DIR}/.public-ip"; } || true
-                success "成功获取公网 IPv4 地址。"
-                return 0
-            fi
+    for service in https://api.ipify.org https://ip.sb https://api6.ipify.org https://ipv6.ip.sb; do
+        [[ "$service" != https://api6.ipify.org ]] || warn "未能获取公网 IPv4 地址，正在尝试获取 IPv6..."
+        ip=$(safe_curl "$service" | tr -d '[:space:]') || continue
+        if [[ "$service" == https://api6.ipify.org || "$service" == https://ipv6.ip.sb ]]; then
+            validate_ipv6 "$ip" || continue
+            family=6
+            ip="[$ip]"
+        else
+            validate_ipv4 "$ip" || continue
+            family=4
         fi
-    done
-    
-    warn "未能获取公网 IPv4 地址，正在尝试获取 IPv6..."
-    
-    # 尝试获取 IPv6
-    for service in "${ipv6_services[@]}"; do
-        if ip=$(safe_curl "$service" | tr -d '[:space:]'); then
-            if validate_ipv6 "$ip"; then
-                echo "[$ip]"
-                { [[ -d "${INSTALL_DIR}" ]] && printf '%s\n' "[$ip]" 2>/dev/null > "${INSTALL_DIR}/.public-ip"; } || true
-                success "成功获取公网 IPv6 地址。"
-                return 0
-            fi
+        # 同目录原子替换，不跟随旧链接；目录/不可写缓存不影响有效地址。
+        if staged=$(mktemp "${cache_file}.XXXXXX" 2>/dev/null); then
+            { printf '%s\n' "$ip" > "$staged" && mv -fT -- "$staged" "$cache_file"; } 2>/dev/null ||
+                rm -f -- "$staged" 2>/dev/null || true
         fi
+        printf '%s\n' "$ip"
+        success "成功获取公网 IPv${family} 地址。"
+        return 0
     done
     
     warn "无法获取公网IP地址，请检查网络连接。"
@@ -909,6 +909,31 @@ service_main_pid() {
     printf '%s\n' "$pid"
 }
 
+wait_service_stable() {
+    local attempt pid='' observed_pid stable=false
+    for ((attempt=1; attempt<=SERVICE_START_ATTEMPTS; attempt++)); do
+        if systemctl is-active --quiet ss-rust && pid=$(service_main_pid); then
+            stable=true
+            break
+        fi
+        sleep "$SERVICE_START_WAIT"
+    done
+    # Type=simple 的 active 不是就绪通知；确认同一真实主进程持续存活。
+    if [[ "$stable" == true ]]; then
+        for ((attempt=1; attempt<=SERVICE_START_ATTEMPTS; attempt++)); do
+            sleep "$SERVICE_START_WAIT"
+            if ! systemctl is-active --quiet ss-rust || ! observed_pid=$(service_main_pid) || [[ "$observed_pid" != "$pid" ]]; then
+                stable=false
+                break
+            fi
+        done
+    fi
+    [[ "$stable" == true ]] && return 0
+    warn "服务启动失败，请检查配置或查看日志"
+    journalctl -u ss-rust --no-pager -n 20 >&2 || true
+    return 1
+}
+
 manage_service() {
     if ! command -v systemctl &> /dev/null; then
         error "未找到 systemd，无法管理服务。"
@@ -922,31 +947,8 @@ manage_service() {
             info "正在执行: systemctl $1 ss-rust"
             if systemctl "$1" ss-rust; then
                 if [[ "$1" == "start" || "$1" == "restart" ]]; then
-                    local attempt pid='' observed_pid stable=false
-                    for ((attempt=1; attempt<=SERVICE_START_ATTEMPTS; attempt++)); do
-                        if systemctl is-active --quiet ss-rust && pid=$(service_main_pid); then
-                            stable=true
-                            break
-                        fi
-                        sleep "$SERVICE_START_WAIT"
-                    done
-                    # Type=simple 的 active 不是就绪通知；确认同一真实主进程持续存活。
-                    if [[ "$stable" == true ]]; then
-                        for ((attempt=1; attempt<=SERVICE_START_ATTEMPTS; attempt++)); do
-                            sleep "$SERVICE_START_WAIT"
-                            if ! systemctl is-active --quiet ss-rust || ! observed_pid=$(service_main_pid) || [[ "$observed_pid" != "$pid" ]]; then
-                                stable=false
-                                break
-                            fi
-                        done
-                    fi
-                    if [[ "$stable" == true ]]; then
-                        success "服务主进程持续运行"
-                    else
-                        warn "服务启动失败，请检查配置或查看日志"
-                        journalctl -u ss-rust --no-pager -n 20 >&2 || true
-                        return 1
-                    fi
+                    wait_service_stable || return 1
+                    success "服务主进程持续运行"
                 else
                     success "服务已停止。"
                 fi
@@ -1011,8 +1013,9 @@ stop_residual_processes() {
 }
 
 has_installation_residue() {
-    [[ -e "$BINARY_PATH" || -d "$INSTALL_DIR" || -e "$SYSTEMD_SERVICE_FILE" ||
-       -d "${SYSTEMD_SERVICE_FILE}.d" ]] && return 0
+    [[ -e "$BINARY_PATH" || -L "$BINARY_PATH" || -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ||
+       -e "$SYSTEMD_SERVICE_FILE" || -L "$SYSTEMD_SERVICE_FILE" ||
+       -d "${SYSTEMD_SERVICE_FILE}.d" || -L "${SYSTEMD_SERVICE_FILE}.d" ]] && return 0
     # 安装入口允许先补依赖；卸载入口无法检查时必须进入流程并明确失败。
     if ! command -v pgrep >/dev/null 2>&1; then
         [[ "${1:-}" != install ]]
@@ -1026,10 +1029,12 @@ has_installation_residue() {
 
 run_uninstall_logic() {
     info "正在卸载 shadowsocks-rust..."
+    local active
+    active=$(service_active_state) || error "无法确认服务运行状态，已中止卸载。"
     
     # 停止并禁用服务
     if command -v systemctl >/dev/null 2>&1; then
-        if [[ -f "$SYSTEMD_SERVICE_FILE" ]] || systemctl is-enabled --quiet ss-rust 2>/dev/null || systemctl is-active --quiet ss-rust 2>/dev/null; then
+        if [[ -f "$SYSTEMD_SERVICE_FILE" || "$active" == true ]] || systemctl is-enabled --quiet ss-rust 2>/dev/null; then
             info "正在停止并禁用服务..."
             if ! systemctl stop ss-rust &>/dev/null; then
                 [[ ! -f "$SYSTEMD_SERVICE_FILE" ]] || error "无法停止 ss-rust 服务，已中止卸载。"
@@ -1039,9 +1044,8 @@ run_uninstall_logic() {
     fi
     # 无论 unit 是否存在/活跃，都独立检查并验证外部残留进程。
     stop_residual_processes || error "无法确认 ss-rust 残留进程已停止，已中止卸载。"
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ss-rust 2>/dev/null; then
-        error "ss-rust 服务仍在运行，已中止卸载。"
-    fi
+    active=$(service_active_state) || error "无法确认服务已停止，已中止卸载。"
+    [[ "$active" == false ]] || error "ss-rust 服务仍在运行，已中止卸载。"
 
     # 删除所有相关文件、配置和临时备份
     info "正在删除所有相关文件和配置..."
@@ -1077,18 +1081,17 @@ install_flow() {
     # 网络、校验、解压和可执行性检查完成后，才快照并停用现有服务。
     prepare_download "$version" "$arch" || error "准备程序失败。"
     backup_install_state || error "备份失败。"
+    if [[ -f "${TMP_DIR}/was-active" ]]; then
+        info "正在暂时停止旧服务，以安全替换程序..."
+        systemctl stop ss-rust || error "无法停止旧服务，已中止操作。"
+    fi
     # 残留处理：unit 存在但程序不存在（中断的卸载/手动删除残留）→ 移除旧 unit，让下方重建正式服务
     if [[ -f "$SYSTEMD_SERVICE_FILE" && ! -f "$BINARY_PATH" ]]; then
         warn "检测到残留的 systemd 服务文件（程序不存在），正在移除并重新创建服务..."
         rm -f "$SYSTEMD_SERVICE_FILE" || error "删除残留服务失败。"
         systemctl daemon-reload >/dev/null 2>&1 || error "重载服务失败。"
     fi
-    if [[ -f "$SYSTEMD_SERVICE_FILE" ]]; then
-        if systemctl is-active --quiet ss-rust 2>/dev/null; then
-            info "正在暂时停止旧服务，以安全替换程序..."
-            systemctl stop ss-rust || error "无法停止旧服务，已中止操作。"
-        fi
-    fi
+
     stop_residual_processes || error "无法确认残留的 ss-rust 进程已停止，已中止操作。"
     download_and_install "$version" || error "安装程序失败。"
 
@@ -1394,6 +1397,11 @@ main_menu() {
         draw_divider
 
         read -r -p "请输入您的选项 [0-10]: " choice < /dev/tty || { info "输入终止，退出脚本。"; exit 0; }
+
+        if [[ -f "${TMP_DIR}/KEEP" && "$choice" != 0 && "$choice" != 5 && "$choice" != 9 && "$choice" != 10 ]]; then
+            warn "有未恢复的备份，当前只允许查看信息、状态、时间同步或退出：$TMP_DIR"
+            continue
+        fi
 
         case "$choice" in
             # 菜单操作在子 shell 中执行：内部 error() 只终止本次操作，不退出整个脚本。

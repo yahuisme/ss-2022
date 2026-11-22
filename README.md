@@ -1,6 +1,6 @@
 # ss-2022
 
-版本：`v26.11.19`
+版本：`v26.11.22`
 
 基于 [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) 的 Shadowsocks 2022 一键安装与管理脚本。
 
@@ -48,4 +48,4 @@ PASSWORD="$(openssl rand -base64 16)" && bash <(curl -fsSL https://raw.githubuse
 
 </details>
 
-失败时脚本尝试回滚；恢复不完整时不重启服务。请勿并发运行。未完成时保留报出的 `${TMPDIR:-/tmp}/ss-rust.*` 恢复目录，按其中的 `old-*` 文件和 `was-*` 状态人工恢复后再重试。重新运行不会自动接续恢复，勿删除备份绕过错误。
+失败时脚本尝试回滚；恢复不完整时保留备份，并阻止当前菜单继续修改或启停代理。请勿并发运行。未完成时保留报出的 `${TMPDIR:-/tmp}/ss-rust.*` 恢复目录，按其中的 `old-*` 文件和 `was-*` 状态人工恢复后再重试。重新运行不会自动接续恢复，勿删除备份绕过错误。

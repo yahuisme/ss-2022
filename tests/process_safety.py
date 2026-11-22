@@ -7,6 +7,10 @@ def extract(n):
  return m[0].replace('/proc/', '${RUN}/proc/')
 class Review(unittest.TestCase):
  def run_case(self,names,body):
+  if {'backup_install_state','run_uninstall_logic'}.intersection(names):
+   names=list(dict.fromkeys(names+['service_active_state']))
+  if 'manage_service' in names:
+   names=list(dict.fromkeys(names+['wait_service_stable','service_main_pid']))
   with tempfile.TemporaryDirectory(prefix='ss2022-independent-',dir=ROOT) as d:
    setup='''set -euo pipefail
 RUN="$PWD"; BINARY_PATH="$RUN/bin"; INSTALL_DIR="$RUN/config"; CONFIG_PATH="$RUN/config/cfg"; VERSION_FILE="$RUN/config/ver"; SYSTEMD_SERVICE_FILE="$RUN/unit"; TMP_DIR="$RUN/snap"
@@ -15,8 +19,10 @@ error() { exit "${2:-1}"; }; warn() { :; }; success() { :; }; info() { :; }
 systemctl() { return 99; }; pgrep() { return 99; }; kill() { exit 99; }; pkill() { exit 99; }; apt-get() { exit 99; }; sleep() { :; }; journalctl() { :; }
 readlink() { return 99; }
 stop_residual_processes() { :; }
+wait_service_stable() { :; }
 '''
-   p=pathlib.Path(d)/'test.sh';p.write_text(setup+'\n'+'\n'.join(extract(n) for n in names)+'\n'+body)
+   blocks=[extract(n).replace('< /dev/tty','< /dev/null') if n == 'main_menu' else extract(n) for n in names]
+   p=pathlib.Path(d)/'test.sh';p.write_text(setup+'\n'+'\n'.join(blocks)+'\n'+body)
    r=subprocess.run(['bash',str(p)],cwd=d,capture_output=True,text=True,timeout=10)
    self.assertEqual(r.returncode,0,r.stdout+r.stderr)
  def test_mainpid_legacy_output(self):
@@ -28,6 +34,95 @@ for reply in MainPID=0 MainPID=bad Other=12 $'MainPID=12\\nMainPID=13'; do
  systemctl() { printf '%s\\n' "$reply"; }
  if service_main_pid; then exit 80; fi
 done
+''')
+ def test_backup_rejects_unconfirmed_active_state_without_overwriting_snapshots(self):
+  for reply,status in [('',1),('ActiveState=inactive',1),('garbage',0),('ActiveState=activating',0)]:
+   with self.subTest(reply=reply,status=status):
+    self.run_case(['backup_install_state'],f'''REPLY={reply!r}\nSTATUS={status}\n'''+r'''
+mkdir -p "$TMP_DIR" "$INSTALL_DIR"
+printf recovery > "$TMP_DIR/old-config"
+printf original > "$CONFIG_PATH"
+printf unit > "$SYSTEMD_SERVICE_FILE"
+BACKUP_ACTIVE=false INSTALL_COMMITTED=false
+systemctl() {
+ printf '%s\n' "$*" >> calls
+ case "$1" in
+  show) printf '%s\n' "$REPLY"; return "$STATUS";;
+  is-active) printf '%s\n' "$REPLY"; return "$STATUS";;
+  is-enabled) printf 'disabled\n'; return 1;;
+  *) touch unexpected-mutation; return 0;;
+ esac
+}
+if (backup_install_state); then exit 80; fi
+[[ $(cat "$TMP_DIR/old-config") = recovery && $(cat "$CONFIG_PATH") = original ]]
+[[ ! -e unexpected-mutation ]]
+''')
+ def test_uninstall_rejects_failed_manager_query_before_deletion(self):
+  self.run_case(['run_uninstall_logic'],r'''
+mkdir -p "$INSTALL_DIR"
+printf original > "$CONFIG_PATH"
+printf program > "$BINARY_PATH"
+systemctl() { if [[ "$1" = show || "$1" = is-active ]]; then printf 'ActiveState=inactive\n'; return 1; fi; return 0; }
+stop_residual_processes() { touch processes; }
+cleanup_uninstall_residue() { touch cleaned; }
+if (run_uninstall_logic); then exit 80; fi
+[[ $(cat "$CONFIG_PATH") = original && $(cat "$BINARY_PATH") = program ]]
+[[ ! -e processes && ! -e cleaned ]]
+''')
+ def test_pending_recovery_blocks_proxy_mutations_in_actual_menu(self):
+  self.run_case(['main_menu','manage_service','run_uninstall_logic','install_flow','do_install','do_update','do_modify_config'],r'''
+mkdir -p "$TMP_DIR" "$INSTALL_DIR"
+printf old-recovery > "$TMP_DIR/old-config"
+touch "$TMP_DIR/KEEP" "$SYSTEMD_SERVICE_FILE"
+printf '1.0.0\n' > "$VERSION_FILE"
+printf program > "$BINARY_PATH"
+printf config > "$CONFIG_PATH"
+BACKUP_ACTIVE=false INSTALL_COMMITTED=false
+SCRIPT_VERSION=test C_CYAN='' C_RESET='' C_YELLOW='' C_GREEN='' C_RED='' C_MAGENTA=''
+cprintf() { printf "$@"; }; menu_item() { :; }; draw_divider() { :; }; clear() { :; }
+info() { :; }; warn() { :; }; on_exit() { return 0; }
+error() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
+systemctl() { printf '%s\n' "$*" >> services; case "$1" in is-active) return 1;; *) touch mutated; return 0;; esac; }
+load_config() { touch mutated; exit 81; }
+get_latest_version() { touch mutated; exit 81; }
+check_systemd() { touch mutated; exit 81; }
+n=0
+read() {
+ if [[ "$*" = *choice* ]]; then
+  n=$((n+1)); case "$n" in 1) choice=6;; 2) choice=4;; 3) choice=2;; 4) choice=3;; 5) choice=1;; 6) choice=0;; *) exit 99;; esac
+ fi
+}
+trap '[[ ! -e mutated && $(cat "$TMP_DIR/old-config") = old-recovery && -e "$TMP_DIR/KEEP" ]] && ! grep -Eq "^(start|restart|stop|disable|enable)" services || exit 80' EXIT
+main_menu
+'''.replace('< /dev/tty','< /dev/null'))
+  # main_menu exits the fixture intentionally; assert its side-effect marker in
+  # a parent EXIT trap rather than unreachable statements after main_menu.
+ def test_restore_requires_stable_executable_verified_process(self):
+  for stable in (False,True):
+   with self.subTest(stable=stable):
+    self.run_case(['restore_install_state','manage_service','service_main_pid'],f'STABLE={str(stable).lower()}\n'+r'''
+mkdir -p "$TMP_DIR" "$INSTALL_DIR"
+BACKUP_ACTIVE=true
+for n in binary version config service; do printf 'old-%s' "$n" > "$TMP_DIR/old-$n"; done
+for p in "$BINARY_PATH" "$VERSION_FILE" "$CONFIG_PATH" "$SYSTEMD_SERVICE_FILE"; do printf new > "$p"; done
+touch "$TMP_DIR/was-active"
+systemctl() {
+ case "$1" in
+  is-active)
+   local n=0; [[ ! -f probes ]] || n=$(cat probes)
+   printf '%s\n' "$((n+1))" > probes
+   [[ "$STABLE" == true || "$n" -eq 0 ]];;
+  show) printf 'MainPID=12\n';;
+  *) return 0;;
+ esac
+}
+readlink() { printf '%s\n' "$BINARY_PATH"; }
+if restore_install_state; then
+ [[ "$STABLE" == true ]] || exit 80
+else
+ [[ "$STABLE" == false ]] || exit 80
+fi
+[[ $(cat "$BINARY_PATH") = old-binary && -e probes ]]
 ''')
  def test_restore_does_not_restart_mixed_installation(self):
   for fault in ('copy', 'reload', 'stop'):
@@ -59,6 +154,7 @@ for p in "$BINARY_PATH" "$VERSION_FILE" "$CONFIG_PATH" "$SYSTEMD_SERVICE_FILE"; 
 printf '%s' "$ORIGINAL" > enabled-state
 systemctl() {
  case "$1" in
+ show) printf 'ActiveState=inactive\n';;
  is-active) return 1;;
  is-enabled) cat enabled-state; [[ $(cat enabled-state) != disabled ]];;
  enable) if [[ "$*" = *--runtime* ]]; then printf enabled-runtime > enabled-state; else printf enabled > enabled-state; fi;;
@@ -107,7 +203,7 @@ create_systemd_service
 mkdir -p "$TMP_DIR" "$INSTALL_DIR"
 touch "$SYSTEMD_SERVICE_FILE"
 BACKUP_ACTIVE=false INSTALL_COMMITTED=false
-systemctl() { if [[ "$1" = is-enabled ]]; then printf unknown; return 2; fi; return 1; }
+systemctl() { if [[ "$1" = is-enabled ]]; then printf unknown; return 2; elif [[ "$1" = show ]]; then printf 'ActiveState=inactive\n'; return 0; fi; return 1; }
 if (backup_install_state); then exit 80; fi
 [[ "$BACKUP_ACTIVE" = false && ! -e "$TMP_DIR/was-enabled" ]]
 ''')

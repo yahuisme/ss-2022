@@ -42,7 +42,7 @@ check_dependencies() { :; }
 enable_time_sync() { :; }
 detect_arch() { printf aarch64; }
 prepare_download() { printf 'prepare\n' >> calls; }
-backup_install_state() { printf 'snapshot\n' >> calls; }
+backup_install_state() { printf 'snapshot\n' >> calls; touch "$TMP_DIR/was-active"; }
 systemctl() { [[ "$1" != stop ]] || printf 'stop\n' >> calls; }
 stop_residual_processes() { printf 'processes\n' >> calls; }
 download_and_install() { printf 'install\n' >> calls; }
@@ -52,6 +52,32 @@ touch "$SYSTEMD_SERVICE_FILE" "$BINARY_PATH"
 [[ $(cat calls) = $'prepare\nsnapshot\nstop\nprocesses\ninstall' ]]
 ''')
 
+    def test_active_stale_unit_stops_before_unit_removal(self):
+        self.run_shell(['install_flow'], r'''
+check_systemd() { :; }
+detect_os() { printf debian; }
+check_dependencies() { :; }
+enable_time_sync() { :; }
+detect_arch() { printf aarch64; }
+prepare_download() { :; }
+backup_install_state() { touch "$TMP_DIR/was-active"; }
+touch "$SYSTEMD_SERVICE_FILE"
+systemctl() {
+    printf '%s\n' "$*" >> calls
+    if [[ "$1" = stop ]]; then
+        [[ -f "$SYSTEMD_SERVICE_FILE" ]] || exit 81
+        touch stopped
+    elif [[ "$1" = daemon-reload ]]; then
+        [[ -e stopped && ! -e "$SYSTEMD_SERVICE_FILE" ]] || exit 81
+    fi
+}
+stop_residual_processes() { [[ -e stopped ]] || exit 81; }
+download_and_install() { printf program > "$BINARY_PATH"; }
+create_systemd_service() { touch "$SYSTEMD_SERVICE_FILE"; }
+manage_service() { :; }
+(install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 1.25.0) || exit 80
+[[ -e stopped && -f "$SYSTEMD_SERVICE_FILE" ]]
+''')
     def test_config_failure_cleans_secret_staging(self):
         for fault in ('invalid-original', 'jq-write', 'chmod', 'rename'):
             with self.subTest(fault=fault):

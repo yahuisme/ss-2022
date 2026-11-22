@@ -12,6 +12,8 @@ info() { :; }; success() { :; }; warn() { :; }
 '''
 class Tests(unittest.TestCase):
  def run_shell(self,names,body):
+  if 'run_uninstall_logic' in names:
+   names=list(dict.fromkeys(names+['service_active_state']))
   with tempfile.TemporaryDirectory(prefix='ss2022-fix-') as d:
    p=pathlib.Path(d)/'fixture.sh';p.write_text(SETUP+'\n'+'\n'.join(extract(n) for n in names)+'\n'+body)
    o=subprocess.run(['bash',str(p)],cwd=d,text=True,capture_output=True,timeout=15)
@@ -26,6 +28,27 @@ install_flow() { touch mutation; exit 81; }
 run_uninstall_logic() { touch mutation; exit 81; }
 main_menu() { touch mutation; exit 81; }
 ''' + f'if (main {args}); then rc=0; else rc=$?; fi\n[[ $rc = {code} && ! -e mutation ]]\n')
+ def test_residue_includes_dangling_managed_paths(self):
+  for path in ('$BINARY_PATH','$SYSTEMD_SERVICE_FILE','$INSTALL_DIR'):
+   with self.subTest(path=path):
+    self.run_shell(['has_installation_residue'],r'''
+ss_rust_pids() { return 0; }
+ln -s "$PWD/missing" "PATH"
+has_installation_residue install || exit 80
+'''.replace('PATH',path))
+ def test_uninstall_cleanup_keeps_unowned_prefixed_files(self):
+  with tempfile.TemporaryDirectory(prefix='ss2022-cleanup-') as directory:
+   root=pathlib.Path(directory)
+   block=extract('cleanup_uninstall_residue')
+   block=block.replace('/usr/local/bin',str(root/'bin')).replace('/etc/systemd/system/ss-rust.service.d',str(root/'dropin')).replace('/run/ss-rust',str(root/'runtime'))
+   (root/'bin').mkdir()
+   sibling=root/'bin/ss-rust.new.operator-data'
+   sibling.write_text('unrelated')
+   fixture=root/'fixture.sh';fixture.write_text('set -euo pipefail\n'+block+'\ncleanup_uninstall_residue\n')
+   result=subprocess.run(['bash',str(fixture)],capture_output=True,text=True,timeout=10)
+   self.assertEqual(result.returncode,0,result.stderr)
+   self.assertTrue(sibling.is_file(),'uninstall deleted another operation or operator-owned prefixed file')
+   self.assertEqual(sibling.read_text(),'unrelated')
  def test_cli_residue_guard(self):
   key=base64.b64encode(bytes(16)).decode()
   self.run_shell(['main','get_key_bytes','has_installation_residue'],f'''
@@ -41,7 +64,7 @@ if (main --port 8388 --password '{key}'); then exit 80; else [[ $? = 1 ]]; fi
  def test_uninstall_cleans_before_reload(self):
   self.run_shell(['run_uninstall_logic'],r'''
 systemctl() {
- case "$1" in is-active|is-enabled) return 1;; daemon-reload) [[ -f cleaned ]] || exit 81;; esac
+ case "$1" in show) printf 'ActiveState=inactive\n';; is-active|is-enabled) return 1;; daemon-reload) [[ -f cleaned ]] || exit 81;; esac
 }
 stop_residual_processes() { :; }
 cleanup_uninstall_residue() { touch cleaned; }
@@ -109,6 +132,20 @@ check_dependencies debian
   self.assertIn('validate_ipv4 "$ip"',body)
   self.assertNotIn('local valid=true',body)
   self.assertNotIn('IFS=. read -ra octets',body)
+ def test_public_ip_cache_does_not_follow_links_or_replace_directories(self):
+  self.run_shell(['validate_ipv4','validate_ipv6','get_public_ip'],r'''
+mkdir -p "$INSTALL_DIR"
+printf 'do-not-change\n' > target
+ln -s "$PWD/target" "$INSTALL_DIR/.public-ip"
+safe_curl() { printf '198.51.100.22\n'; }
+[[ $(get_public_ip) = 198.51.100.22 ]]
+[[ $(cat target) = do-not-change && ! -L "$INSTALL_DIR/.public-ip" ]]
+rm -f "$INSTALL_DIR/.public-ip"
+mkdir "$INSTALL_DIR/.public-ip"
+printf keep > "$INSTALL_DIR/.public-ip/owned-by-operator"
+[[ $(get_public_ip) = 198.51.100.22 ]]
+[[ $(cat "$INSTALL_DIR/.public-ip/owned-by-operator") = keep ]]
+''')
  def test_public_ip_ipv6_endpoint_and_fallback(self):
   o=self.run_shell(['validate_ipv4','validate_ipv6','get_public_ip'],r'''
 mkdir -p "$INSTALL_DIR"

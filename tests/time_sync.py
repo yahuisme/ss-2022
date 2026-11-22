@@ -97,7 +97,7 @@ backup_install_state() { echo SNAPSHOT; exit 99; }
     def test_menu_time_sync_returns_after_failure(self):
         with tempfile.TemporaryDirectory(prefix='ss2022-time-menu-') as tmp:
             script = 'set -euo pipefail\n' + function('main_menu').replace('< /dev/tty', '< /dev/null') + r'''
-VERSION_FILE="$TMPDIR/absent-version"; SCRIPT_VERSION=test
+VERSION_FILE="$TMPDIR/absent-version"; TMP_DIR="$TMPDIR"; SCRIPT_VERSION=test
 C_CYAN=''; C_RESET=''; C_YELLOW=''; C_GREEN=''; C_RED=''; C_MAGENTA=''
 cprintf() { printf "$@"; }; draw_divider() { :; }
 menu_item() { printf '%s %s\n' "$2" "$3"; }

@@ -1,7 +1,9 @@
 #!/bin/bash
+# shellcheck disable=SC2034 # Globals are consumed by extracted real functions.
 set -euo pipefail
 ROOT="${SS_TEST_ROOT:?}"
 RUN="$ROOT/runs/$1"
+# shellcheck disable=SC1091 # Generated from reviewed functions in build_harness.py.
 source "$ROOT/actual-functions.sh"
 TMP_DIR="$RUN/tmp"; INSTALL_DIR="$RUN/config"; BINARY_PATH="$RUN/bin/ss-rust"; CONFIG_PATH="$INSTALL_DIR/config.json"; VERSION_FILE="$INSTALL_DIR/ver.txt"; SYSTEMD_SERVICE_FILE="$RUN/system/ss-rust.service"
 BACKUP_ACTIVE=false; INSTALL_COMMITTED=false
@@ -32,7 +34,9 @@ systemctl() {
      [[ $n -le 2 ]]
    elif [[ "$CASE" == inactive_after_restart ]]; then return 3
    else [[ -f "$RUN/active" ]]; fi ;;
- show) printf "MainPID=4242\n" ;;
+ show) if [[ "$*" = *ActiveState* ]]; then
+   if [[ -f "$RUN/active" ]]; then printf 'ActiveState=active\n'; else printf 'ActiveState=inactive\n'; fi
+  else printf 'MainPID=4242\n'; fi ;;
  is-enabled) if [[ -f "$RUN/enabled" ]]; then printf 'enabled\n'; else printf 'disabled\n'; return 1; fi ;;
  stop) [[ "$CASE" != fresh_stop_failure ]] || return 1; command rm -f "$RUN/active" ;;
  disable) command rm -f "$RUN/enabled" ;;
@@ -68,6 +72,7 @@ download_and_install() {
 }
 generate_config() { write_config 8388 AAAAAAAAAAAAAAAAAAAAAA== "$DEFAULT_ENCRYPTION_METHOD"; }
 # Redirect only prompt reads; real TSV parsing still uses builtin read.
+# shellcheck disable=SC2162 # Delegate the caller's original parsing options.
 read() { if [[ "$*" == *' -p '* || "$*" == '-p '* ]]; then local dest="${!#}"; case "$dest" in method_choice|new_password_input) printf -v "$dest" '';; new_port) printf -v "$dest" '8390';; choice) printf -v "$dest" '%s' "${CONFIRM_REPLY:-y}";; *) return 99;; esac; else builtin read "$@"; fi; }
 CASE="$1"
 case "$CASE" in
