@@ -8,7 +8,7 @@
 systemd-run --quiet --pipe --wait --collect --slice=hermes-proxy-audit.slice \
   -p MemoryMax=1G -p MemorySwapMax=0 --working-directory="$PWD" \
   --setenv=TMPDIR=/root/.hermes/cache/scratch --setenv=PYTHONDONTWRITEBYTECODE=1 \
-  bash -c 'set -e; bash -n install.sh tests/harness.sh; shellcheck install.sh tests/harness.sh; for test in protocol process_safety download time_sync transaction consumers; do python3 "tests/$test.py"; done'
+  bash -ec 'for file in install.sh tests/harness.sh; do bash -n "$file"; done; shellcheck install.sh tests/harness.sh; for test in protocol process_safety download time_sync transaction consumers; do python3 "tests/$test.py"; done'
 ```
 
 - `protocol.py`：参数/密钥/URI、IPv4/IPv6、可选缓存原子写入与链接/目录保护、残留识别。

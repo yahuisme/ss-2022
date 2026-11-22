@@ -6,7 +6,7 @@
 
 ## 使用
 
-支持 Debian、Ubuntu、CentOS，架构为 x86_64、aarch64、armv7l。需要 **root、Bash、curl、systemd**；systemd 低于 229 时，新建服务使用 `1024–65535` 端口。在交互终端运行：
+支持 Debian、Ubuntu、CentOS（`x86_64`、`aarch64`、`armv7l`）。需要 **root、Bash、curl、systemd**。新建服务使用非特权用户；systemd 低于 229 时，请选 `1024–65535` 端口。在交互终端运行：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/yahuisme/ss-2022/main/install.sh)
@@ -24,14 +24,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/yahuisme/ss-2022/main/instal
 
 再次运行上方命令，按菜单更新、卸载、修改配置或查看链接，也可管理服务启停。
 
-- 安装时默认开启自动时间同步；已有时间服务直接复用，否则安装 chrony，并检查实际同步结果。同步失败会中止安装，不停止原有代理服务。
-- 菜单 `10` 可单独开启自动时间同步并检查结果；保留系统原有时间源和时区，卸载代理不关闭系统校时。需允许访问时间源的出站 UDP 123，客户端也须开启自动校时。
+- 安装前会启用并验证时间同步：优先复用已有时间服务，否则安装 chrony；失败时不替换原代理服务。菜单 `10` 可单独执行校时。服务端需能访问时间源（出站 UDP 123），客户端也需保持时间准确。卸载代理不关闭校时。
 - 配置：`/etc/ss-rust/config.json`；状态：`systemctl status ss-rust`。
 - 日志：`journalctl -u ss-rust -n 50 --no-pager`。
 - 修改时留空保留当前值；切换算法后密钥留空重新生成，输入 `random` 也会生成新密钥。更改后重新导入客户端。
-- 更新、重装和修改保留原服务启停及自启状态；更新、重装先完成下载、校验和程序版本验证，再停止旧服务替换。菜单重装可选择保留配置，修改仅替换端口、密钥和算法。
+- 更新、重装和修改保留原服务的运行及自启状态。重装可保留配置；修改仅更新端口、密钥和算法。
 - **卸载删除程序、服务及 `/etc/ss-rust` 全部内容；菜单确认回车即同意。**
-- 配置含明文密钥，权限为 `644`；配置信息和链接输出到 stderr，重定向 stdout 不会隐藏密钥，请勿公开。
+- 配置文件以 `0644` 保存密钥；请限制主机访问，勿公开配置或链接。查看配置的输出走 stderr，仅重定向 stdout 不会隐藏这些信息。
 
 <details>
 <summary>无交互安装与帮助</summary>
@@ -48,4 +47,4 @@ PASSWORD="$(openssl rand -base64 16)" && bash <(curl -fsSL https://raw.githubuse
 
 </details>
 
-失败时脚本尝试回滚；恢复不完整时保留备份，并阻止当前菜单继续修改或启停代理。请勿并发运行。未完成时保留报出的 `${TMPDIR:-/tmp}/ss-rust.*` 恢复目录，按其中的 `old-*` 文件和 `was-*` 状态人工恢复后再重试。重新运行不会自动接续恢复，勿删除备份绕过错误。
+恢复不完整时，保留报出的 `${TMPDIR:-/tmp}/ss-rust.*` 目录，按其中的 `old-*` 文件和 `was-*` 状态手动恢复后再重试。重新运行不会接续恢复。请勿并发运行。
