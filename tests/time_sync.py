@@ -74,6 +74,7 @@ sleep() { :; }
         with tempfile.TemporaryDirectory(prefix='ss2022-time-flow-') as tmp:
             script = 'set -euo pipefail\n' + function('install_flow') + r'''
 SYSTEMD_SERVICE_FILE="$TMPDIR/absent.service"; BINARY_PATH="$TMPDIR/absent-bin"
+CONFIG_PATH="$TMPDIR/absent-config"; VERSION_FILE="$TMPDIR/absent-version"
 DEFAULT_ENCRYPTION_METHOD=2022-blake3-aes-128-gcm
 check_systemd() { :; }; detect_os() { echo debian; }; check_dependencies() { :; }
 detect_arch() { echo aarch64; }
@@ -171,6 +172,7 @@ main_menu
             script = ('set -euo pipefail\n' + function('main') + '\n' + function('install_flow') + r'''
 DEFAULT_ENCRYPTION_METHOD=2022-blake3-aes-128-gcm
 SYSTEMD_SERVICE_FILE="$TMPDIR/absent.service"; BINARY_PATH="$TMPDIR/absent-bin"
+CONFIG_PATH="$TMPDIR/absent-config"; VERSION_FILE="$TMPDIR/absent-version"
 check_root() { :; }; init_temp_dir() { :; }
 validate_port() { :; }; validate_password() { :; }; get_key_bytes() { echo 16; }
 has_installation_residue() { return 1; }

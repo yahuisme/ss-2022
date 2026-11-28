@@ -1,6 +1,4 @@
 """Live configuration consumers, all file and service operations private."""
-import base64
-import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -35,6 +33,10 @@ check_port_available() { printf '%s\n' "$*" >> "$PWD/ports"; }
         self.run_shell(names, r'''
 key=AAAAAAAAAAAAAAAAAAAAAA==
 generate_config 65535 "$key" 2022-blake3-aes-128-gcm
+[[ $(stat -c %a "$CONFIG_PATH") = 644 ]]
+jq -e '.server=="::" and .server_port==65535 and .password==$key and
+       .method=="2022-blake3-aes-128-gcm" and .fast_open==false and
+       .mode=="tcp_and_udp" and .timeout==300 and .no_delay==true' --arg key "$key" "$CONFIG_PATH" >/dev/null
 jq '.custom={keep:true}|.dns="1.1.1.1"' "$CONFIG_PATH" > added
 mv added "$CONFIG_PATH"
 backup_install_state() { :; }

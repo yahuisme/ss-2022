@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本
+# Shadowsocks Rust 2022 安装管理脚本 v26.11.28
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.11.22"
+readonly SCRIPT_VERSION="26.11.28"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -76,20 +76,25 @@ service_active_state() {
 restore_install_state() {
     [[ "$BACKUP_ACTIVE" == true ]] || return 0
     local failed=false name target staged
-    # 先停止当前进程，再恢复文件；无法停止时不替换运行中的安装。
-    if [[ -f "$SYSTEMD_SERVICE_FILE" ]]; then
-        if ! systemctl stop ss-rust; then
-            warn "无法停止服务，请手动恢复: $TMP_DIR"
-            return 1
+    local scope=${BACKUP_SCOPE:-install}
+    local -a files=(binary version config service)
+    if [[ "$scope" == config ]]; then files=(config); fi
+    # 只在替换程序或已尝试重启时停止进程；未重启的服务仍使用旧配置。
+    if [[ "$scope" == install || "${CONFIG_RESTART_ATTEMPTED:-false}" == true ]]; then
+        if [[ -f "$SYSTEMD_SERVICE_FILE" || -f "${TMP_DIR}/was-active" ]]; then
+            if ! systemctl stop ss-rust; then
+                warn "无法停止服务，请手动恢复: $TMP_DIR"
+                return 1
+            fi
+            if [[ "$scope" == install && ! -f "${TMP_DIR}/old-service" && ! -L "${TMP_DIR}/old-service" ]] && ! systemctl disable ss-rust; then
+                warn "无法禁用新服务，请手动恢复: $TMP_DIR"
+                return 1
+            fi
         fi
-        if [[ ! -f "${TMP_DIR}/old-service" && ! -L "${TMP_DIR}/old-service" ]] && ! systemctl disable ss-rust; then
-            warn "无法禁用新服务，请手动恢复: $TMP_DIR"
-            return 1
-        fi
+        # unit 停止不能证明外部同路径进程已退出。
+        stop_residual_processes || { warn "无法确认残留进程已停止，请手动恢复: $TMP_DIR"; return 1; }
     fi
-    # unit 停止不能证明外部同路径进程已退出；确认后才替换或删除安装文件。
-    stop_residual_processes || { warn "无法确认残留进程已停止，请手动恢复: $TMP_DIR"; return 1; }
-    for name in binary version config service; do
+    for name in "${files[@]}"; do
         case "$name" in
             binary) target="$BINARY_PATH" ;;
             version) target="$VERSION_FILE" ;;
@@ -107,22 +112,24 @@ restore_install_state() {
             rm -f "$target" || failed=true
         fi
     done
-    if [[ -f "${TMP_DIR}/had-no-install-dir" && -d "$INSTALL_DIR" ]]; then
+    if [[ "$scope" == install && -f "${TMP_DIR}/had-no-install-dir" && -d "$INSTALL_DIR" ]]; then
         rmdir "$INSTALL_DIR" || failed=true
     fi
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl daemon-reload || failed=true
-        if [[ -f "${TMP_DIR}/was-enabled-runtime" ]]; then
-            systemctl enable --runtime ss-rust || failed=true
-        elif [[ -f "${TMP_DIR}/was-enabled" ]]; then
-            systemctl enable ss-rust || failed=true
-        elif [[ -f "${TMP_DIR}/was-disabled" ]]; then
-            systemctl disable ss-rust || failed=true
+        if [[ "$scope" == install ]]; then
+            systemctl daemon-reload || failed=true
+            if [[ -f "${TMP_DIR}/was-enabled-runtime" ]]; then
+                systemctl enable --runtime ss-rust || failed=true
+            elif [[ -f "${TMP_DIR}/was-enabled" ]]; then
+                systemctl enable ss-rust || failed=true
+            elif [[ -f "${TMP_DIR}/was-disabled" ]]; then
+                systemctl disable ss-rust || failed=true
+            fi
         fi
-        if [[ "$failed" = false && ( -f "${TMP_DIR}/old-service" || -L "${TMP_DIR}/old-service" ) ]]; then
-            if [[ -f "${TMP_DIR}/was-active" ]]; then
-                if ! systemctl restart ss-rust || ! wait_service_stable; then failed=true; fi
-            else
+        if [[ "$failed" == false ]]; then
+            if [[ -f "${TMP_DIR}/was-active" && ( "$scope" == install || "${CONFIG_RESTART_ATTEMPTED:-false}" == true ) ]]; then
+                if [[ ! -f "$SYSTEMD_SERVICE_FILE" ]] || ! systemctl restart ss-rust || ! wait_service_stable; then failed=true; fi
+            elif [[ "$scope" == install && -f "$SYSTEMD_SERVICE_FILE" ]]; then
                 systemctl stop ss-rust || failed=true
             fi
         fi
@@ -154,24 +161,33 @@ trap 'exit 143' TERM
 backup_install_state() {
     INSTALL_COMMITTED=false
     BACKUP_ACTIVE=false
+    BACKUP_SCOPE=${1:-install}
+    CONFIG_RESTART_ATTEMPTED=false
     if [[ -f "${TMP_DIR}/KEEP" ]]; then
         error "有未恢复的备份，请先处理: $TMP_DIR"
     fi
     local was_active
     was_active=$(service_active_state) || error "无法确认服务运行状态，未修改安装或快照。"
+    if [[ "$was_active" == true && ! -f "$SYSTEMD_SERVICE_FILE" ]]; then
+        error "服务正在运行，但缺少本地 unit 文件，无法保证回滚。"
+    fi
     mkdir -p "$TMP_DIR" || error "创建临时目录失败。"
     rm -f "${TMP_DIR}/old-"{binary,version,config,service} "${TMP_DIR}/was-"{active,enabled,enabled-runtime,disabled} \
         "${TMP_DIR}/had-no-install-dir" || error "清理旧快照失败。"
+    if [[ -f "$CONFIG_PATH" || -L "$CONFIG_PATH" ]]; then cp -pP "$CONFIG_PATH" "${TMP_DIR}/old-config" || error "备份配置文件失败，已中止操作。"; fi
+    if [[ "$was_active" == true ]]; then
+        : > "${TMP_DIR}/was-active" || error "保存服务状态失败。"
+    fi
+    if [[ "$BACKUP_SCOPE" == config ]]; then
+        BACKUP_ACTIVE=true
+        return 0
+    fi
     if [[ ! -e "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]]; then
         : > "${TMP_DIR}/had-no-install-dir" || error "保存安装目录状态失败。"
     fi
     if [[ -f "$BINARY_PATH" || -L "$BINARY_PATH" ]]; then cp -pP "$BINARY_PATH" "${TMP_DIR}/old-binary" || error "备份旧程序失败，已中止操作。"; fi
     if [[ -f "$VERSION_FILE" || -L "$VERSION_FILE" ]]; then cp -pP "$VERSION_FILE" "${TMP_DIR}/old-version" || error "备份版本文件失败，已中止操作。"; fi
-    if [[ -f "$CONFIG_PATH" || -L "$CONFIG_PATH" ]]; then cp -pP "$CONFIG_PATH" "${TMP_DIR}/old-config" || error "备份配置文件失败，已中止操作。"; fi
     if [[ -f "$SYSTEMD_SERVICE_FILE" || -L "$SYSTEMD_SERVICE_FILE" ]]; then cp -pP "$SYSTEMD_SERVICE_FILE" "${TMP_DIR}/old-service" || error "备份服务文件失败，已中止操作。"; fi
-    if [[ "$was_active" == true ]]; then
-        : > "${TMP_DIR}/was-active" || error "保存服务状态失败。"
-    fi
     if [[ -f "$SYSTEMD_SERVICE_FILE" ]] && command -v systemctl >/dev/null 2>&1; then
         local enabled_state
         enabled_state=$(systemctl is-enabled ss-rust 2>/dev/null) || {
@@ -290,7 +306,7 @@ check_tty() {
 
 # --- 端口可用性检查 ---
 check_port_available() {
-    local port="$1" tcp udp listeners
+    local port="$1" tcp udp listeners occupied
     if command -v ss >/dev/null 2>&1 &&
        tcp=$(ss -H -ltn "sport = :$port" 2>/dev/null) &&
        udp=$(ss -H -lun "sport = :$port" 2>/dev/null); then
@@ -298,10 +314,9 @@ check_port_available() {
         return 0
     fi
     # Older ss may not support -H; a successful netstat query covers both protocols.
-    if command -v netstat >/dev/null 2>&1 && listeners=$(netstat -tuln 2>/dev/null); then
-        if awk -v p=":$port" '$4 ~ p"$" {found=1} END {exit !found}' <<< "$listeners"; then
-            error "端口 ${port} 已被占用，请选择其他端口。"
-        fi
+    if command -v netstat >/dev/null 2>&1 && listeners=$(netstat -tuln 2>/dev/null) &&
+       occupied=$(awk -v p=":$port" '$4 ~ p"$" {print "occupied"; exit}' <<< "$listeners"); then
+        [[ -z "$occupied" ]] || error "端口 ${port} 已被占用，请选择其他端口。"
         return 0
     fi
     error "无法查询 TCP/UDP 监听状态，请检查 ss 或 netstat。" 3
@@ -737,7 +752,7 @@ download_and_install() {
     mkdir -p "$INSTALL_DIR" || error "创建安装目录失败。"
     local new_binary
     new_binary=$(mktemp "${BINARY_PATH}.new.XXXXXX") || error "创建临时文件失败。"
-    if ! install -m 755 "$PREPARED_BINARY" "$new_binary" || ! mv -f "$new_binary" "$BINARY_PATH"; then
+    if ! install -m 755 "$PREPARED_BINARY" "$new_binary" || ! mv -fT "$new_binary" "$BINARY_PATH"; then
         rm -f "$new_binary" || true
         error "替换程序失败。"
     fi
@@ -746,7 +761,7 @@ download_and_install() {
     local new_version
     new_version=$(mktemp "${VERSION_FILE}.new.XXXXXX") || error "创建临时文件失败。"
     if ! printf '%s\n' "$version" > "$new_version" || ! chmod 644 "$new_version" ||
-       ! chown root:root "$new_version" || ! mv -f "$new_version" "$VERSION_FILE"; then
+       ! chown root:root "$new_version" || ! mv -fT "$new_version" "$VERSION_FILE"; then
         rm -f "$new_version" || true
         error "写入版本失败。"
     fi
@@ -763,34 +778,48 @@ write_config() {
     # 低端口需要 systemd 的 ambient capability 支持；保留已有 root 服务。
     (( port >= 1024 )) || check_service_port "$port"
     # 确保安装目录存在
-    mkdir -p "$INSTALL_DIR" || error "创建安装目录失败。"
-    
-    # 校验原配置后再创建暂存文件，失败不遗留密钥文件。
-    local tmp_config
-    local source=/dev/null
-    local -a jq_mode=(-n)
-    if [[ -f "$CONFIG_PATH" ]]; then
-        jq -se 'length == 1 and (.[0] | type == "object")' "$CONFIG_PATH" >/dev/null || error "原配置不是单个 JSON 对象。"
-        source="$CONFIG_PATH"
-        jq_mode=()
+    mkdir -p "$INSTALL_DIR" || { warn "创建安装目录失败。"; return 1; }
+
+    # 同一次读取校验并合并原配置；暂存失败不替换原文件。
+    local tmp_config source=/dev/null existing=false
+    if [[ ( -e "$CONFIG_PATH" || -L "$CONFIG_PATH" ) && ! -f "$CONFIG_PATH" ]]; then
+        warn "配置路径不是普通文件。"
+        return 1
     fi
-    tmp_config=$(mktemp "${CONFIG_PATH}.tmp.XXXXXX") || error "创建临时文件失败。"
-    if ! jq -e "${jq_mode[@]}" \
+    if [[ -f "$CONFIG_PATH" ]]; then
+        source="$CONFIG_PATH"
+        existing=true
+    fi
+    tmp_config=$(mktemp "${CONFIG_PATH}.tmp.XXXXXX") || { warn "创建临时文件失败。"; return 1; }
+    if ! jq -se --argjson existing "$existing" \
         --argjson server_port "$port" \
         --arg password "$password" \
         --arg method "$method" \
-        '(if . == null then {
+        '(if $existing then
+            if length == 1 and (.[0] | type == "object") then .[0] else error("expected one JSON object") end
+        else {
             "server": "::",
             "fast_open": false,
             "mode": "tcp_and_udp",
             "timeout": 300,
             "no_delay": true
-        } elif type == "object" then . else error("invalid config") end)
+        } end)
         | .server_port = $server_port | .password = $password | .method = $method' \
-        "$source" > "$tmp_config" || ! chmod 644 "$tmp_config" ||
-        ! chown root:root "$tmp_config" || ! mv -f "$tmp_config" "$CONFIG_PATH"; then
+        "$source" > "$tmp_config" || ! {
+            if [[ "$existing" == true ]]; then
+                cp --attributes-only --preserve=mode,ownership -- "$source" "$tmp_config"
+            else
+                chown root:root "$tmp_config" && chmod 644 "$tmp_config"
+            fi
+        }; then
         rm -f "$tmp_config" || true
-        error "写入配置失败。"
+        return 1
+    fi
+    if ! mv -fT "$tmp_config" "$CONFIG_PATH"; then
+        # Missing staging after an interrupted rename means it may have committed.
+        if [[ ! -e "$tmp_config" ]]; then return 2; fi
+        rm -f "$tmp_config" || true
+        return 1
     fi
 }
 
@@ -1015,7 +1044,7 @@ stop_residual_processes() {
 has_installation_residue() {
     [[ -e "$BINARY_PATH" || -L "$BINARY_PATH" || -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ||
        -e "$SYSTEMD_SERVICE_FILE" || -L "$SYSTEMD_SERVICE_FILE" ||
-       -d "${SYSTEMD_SERVICE_FILE}.d" || -L "${SYSTEMD_SERVICE_FILE}.d" ]] && return 0
+       -e "${SYSTEMD_SERVICE_FILE}.d" || -L "${SYSTEMD_SERVICE_FILE}.d" ]] && return 0
     # 安装入口允许先补依赖；卸载入口无法检查时必须进入流程并明确失败。
     if ! command -v pgrep >/dev/null 2>&1; then
         [[ "${1:-}" != install ]]
@@ -1036,9 +1065,7 @@ run_uninstall_logic() {
     if command -v systemctl >/dev/null 2>&1; then
         if [[ -f "$SYSTEMD_SERVICE_FILE" || "$active" == true ]] || systemctl is-enabled --quiet ss-rust 2>/dev/null; then
             info "正在停止并禁用服务..."
-            if ! systemctl stop ss-rust &>/dev/null; then
-                [[ ! -f "$SYSTEMD_SERVICE_FILE" ]] || error "无法停止 ss-rust 服务，已中止卸载。"
-            fi
+            systemctl stop ss-rust &>/dev/null || error "无法停止 ss-rust 服务，已中止卸载。"
             systemctl disable ss-rust &>/dev/null || error "无法禁用服务，已中止卸载。"
         fi
     fi
@@ -1063,18 +1090,27 @@ run_uninstall_logic() {
 
 install_flow() {
     local configure="$1" port="${2:-}" password="${3:-}" method="${4:-$DEFAULT_ENCRYPTION_METHOD}" version="${5:-}"
-    local os_type arch
+    local os_type arch path config_line current_port current_password current_method
 
     check_systemd
     if [[ -L "$SYSTEMD_SERVICE_FILE" && ! -f "$SYSTEMD_SERVICE_FILE" ]]; then
         error "服务 unit 是已屏蔽或失效的符号链接，请先手动处理。"
     fi
     # 重建 unit 时不继承未纳入快照的用户覆盖；已有完整安装继续保留原 unit/drop-in。
-    if [[ ( ! -f "$SYSTEMD_SERVICE_FILE" || ! -f "$BINARY_PATH" ) && -d "${SYSTEMD_SERVICE_FILE}.d" ]]; then
+    if [[ ( ! -f "$SYSTEMD_SERVICE_FILE" || ! -f "$BINARY_PATH" ) &&
+          ( -e "${SYSTEMD_SERVICE_FILE}.d" || -L "${SYSTEMD_SERVICE_FILE}.d" ) ]]; then
         error "检测到残留的 systemd drop-in，请先备份并卸载或手动处理后重试。"
     fi
+    for path in "$BINARY_PATH" "$VERSION_FILE" "$CONFIG_PATH" "$SYSTEMD_SERVICE_FILE"; do
+        [[ ! -e "$path" || -f "$path" ]] || error "安装路径不是普通文件: $path"
+    done
     os_type=$(detect_os) || error "检测系统失败。"
     check_dependencies "$os_type" || error "检查依赖失败。"
+    if [[ "$configure" == false ]]; then
+        config_line=$(load_config) || return 1
+        IFS=$'\t' read -r current_port current_password current_method <<< "$config_line"
+        validate_existing_config_values "$current_port" "$current_password" "$current_method"
+    fi
     enable_time_sync || error "时间同步失败，已中止安装。"
     arch=$(detect_arch) || error "检测架构失败。"
     version=${version:-$(get_latest_version)} || error "获取版本失败。"
@@ -1148,13 +1184,10 @@ do_update() {
         error "shadowsocks-rust 未安装。请先执行安装。"
     fi
 
-    local current_version latest_version config_line
-    [[ -s "$VERSION_FILE" ]] || error "版本文件缺失或为空，无法执行更新。"
-    current_version=$(<"$VERSION_FILE")
+    local current_version latest_version
+    [[ -f "$VERSION_FILE" && -s "$VERSION_FILE" ]] || error "版本文件缺失、为空或不是普通文件，无法执行更新。"
+    current_version=$(<"$VERSION_FILE") || error "读取版本文件失败。"
     validate_version "$current_version"
-    config_line=$(load_config) || return 1
-    IFS=$'\t' read -r current_port current_password current_method <<< "$config_line"
-    validate_existing_config_values "$current_port" "$current_password" "$current_method"
     latest_version=$(get_latest_version) || error "获取版本失败。"
 
     if [[ "$current_version" == "$latest_version" ]]; then
@@ -1196,7 +1229,6 @@ do_modify_config() {
     config_line=$(load_config) || return 1
     IFS=$'\t' read -r current_port current_password current_method <<< "$config_line"
     validate_existing_config_values "$current_port" "$current_password" "$current_method"
-    key_bytes=$(get_key_bytes "$current_method") || error "获取密钥长度失败。"
 
     info "当前配置："
     info "  端口: $current_port"
@@ -1279,12 +1311,19 @@ do_modify_config() {
     fi
 
     # 写入新配置
-    backup_install_state || error "备份失败。"
+    backup_install_state config || error "备份失败。"
     info "正在写入新配置..."
-    write_config "$new_port" "$new_password" "$new_method" || error "写入配置失败。"
+    if write_config "$new_port" "$new_password" "$new_method"; then
+        :
+    else
+        # 仅确定未替换时解除回滚；可能已换入的配置由退出处理恢复。
+        if [[ $? -eq 1 ]]; then BACKUP_ACTIVE=false; fi
+        error "写入配置失败。"
+    fi
 
     if [[ -f "${TMP_DIR}/was-active" ]]; then
         info "正在重启服务以应用新配置..."
+        CONFIG_RESTART_ATTEMPTED=true
         manage_service "restart" || error "启动服务失败。"
     else
         info "服务当前处于停止状态，配置已更新，将在下次启动时生效。"

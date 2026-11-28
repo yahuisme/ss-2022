@@ -69,6 +69,30 @@ if (run_uninstall_logic); then exit 80; fi
 [[ $(cat "$CONFIG_PATH") = original && $(cat "$BINARY_PATH") = program ]]
 [[ ! -e processes && ! -e cleaned ]]
 ''')
+ def test_uninstall_does_not_disable_active_service_after_failed_stop_without_local_unit(self):
+  self.run_case(['run_uninstall_logic'],r'''
+mkdir -p "$INSTALL_DIR"
+printf program > "$BINARY_PATH"
+systemctl() {
+ case "$1" in
+ show) printf 'ActiveState=active\n';;
+ stop) touch stop-attempted; return 1;;
+ *) touch unexpected-mutation; return 0;;
+ esac
+}
+stop_residual_processes() { touch unexpected-mutation; }
+cleanup_uninstall_residue() { touch unexpected-mutation; }
+if (run_uninstall_logic); then exit 80; fi
+[[ -e stop-attempted && ! -e unexpected-mutation && -f "$BINARY_PATH" ]]
+''')
+ def test_backup_refuses_active_state_without_local_unit(self):
+  self.run_case(['backup_install_state'],r'''
+mkdir -p "$TMP_DIR"
+printf recovery > "$TMP_DIR/old-config"
+systemctl() { [[ "$1" = show ]] || exit 81; printf 'ActiveState=active\n'; }
+if (backup_install_state); then exit 80; fi
+[[ $(<"$TMP_DIR/old-config") = recovery && ! -e "$TMP_DIR/was-active" ]]
+''')
  def test_pending_recovery_blocks_proxy_mutations_in_actual_menu(self):
   self.run_case(['main_menu','manage_service','run_uninstall_logic','install_flow','do_install','do_update','do_modify_config'],r'''
 mkdir -p "$TMP_DIR" "$INSTALL_DIR"

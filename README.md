@@ -1,6 +1,6 @@
 # Shadowsocks 2022 一键安装脚本
 
-版本：`v26.11.22`
+版本：`v26.11.28`
 
 基于 [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) 的 Shadowsocks 2022 一键安装与管理脚本。
 
@@ -30,7 +30,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/yahuisme/ss-2022/main/instal
 - 修改时留空保留当前值；切换算法后密钥留空重新生成，输入 `random` 也会生成新密钥。更改后重新导入客户端。
 - 更新、重装和修改保留原服务的运行及自启状态。重装可保留配置；修改仅更新端口、密钥和算法。
 - **卸载删除程序、服务及 `/etc/ss-rust` 全部内容；菜单确认回车即同意。**
-- 配置文件以 `0644` 保存密钥；请限制主机访问，勿公开配置或链接。查看配置的输出走 stderr，仅重定向 stdout 不会隐藏这些信息。
+- 新建配置文件权限为 `0644`；编辑保留现有权限和属主。请限制主机访问，勿公开配置或链接。查看配置的输出走 stderr，仅重定向 stdout 不会隐藏这些信息。
 
 <details>
 <summary>无交互安装与帮助</summary>
@@ -47,4 +47,4 @@ PASSWORD="$(openssl rand -base64 16)" && bash <(curl -fsSL https://raw.githubuse
 
 </details>
 
-恢复不完整时，保留报出的 `${TMPDIR:-/tmp}/ss-rust.*` 目录，按其中的 `old-*` 文件和 `was-*` 状态手动恢复后再重试。重新运行不会接续恢复。请勿并发运行。
+恢复不完整时，当前菜单会阻止继续修改或启停代理。请保留报出的 `${TMPDIR:-/tmp}/ss-rust.*` 目录，按其中的 `old-*` 文件和 `was-*` 状态手动恢复后再重试（仅修改配置时只备份配置和运行状态）。重新运行不会接续恢复。请勿并发运行。

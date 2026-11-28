@@ -219,6 +219,14 @@ if (check_port_available 8388); then {'true' if good else 'exit 80'}; else {'exi
   for which in ['ss','netstat']:
    stub='ss() { printf "LISTEN 0 128 *:8388 *:*\\n"; }; netstat() { return 0; }' if which=='ss' else 'ss() { return 1; }; netstat() { printf "tcp 0 0 :::8388 :::* LISTEN\\n"; }'
    self.run_shell(['check_port_available'],stub+'\nif (check_port_available 8388); then exit 80; fi')
+ def test_netstat_parser_failure_is_not_a_free_port(self):
+  self.run_shell(['check_port_available'],r'''
+ss() { return 1; }
+netstat() { printf 'tcp 0 0 0.0.0.0:8388 0.0.0.0:* LISTEN\n'; }
+awk() { touch parser-called; return 1; }
+if (check_port_available 8388); then printf 'parser failure passed as free\n' >&2; exit 80; else [[ $? = 3 ]]; fi
+[[ -e parser-called ]]
+''')
  def test_ipv6_boundaries(self):
   for ip,good in [('1::2:',False),(':1::2',False),('2001:db8::1:',False),('::',True),('::1',True),('2001:db8::',True),('::ffff:192.0.2.1',True),('1:2:3:4:5:6:7:8',True)]:
    self.run_shell(['validate_ipv4','validate_ipv6'],f"if validate_ipv6 '{ip}'; then {'true' if good else 'exit 80'}; else {'exit 80' if good else 'true'}; fi")

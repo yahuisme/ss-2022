@@ -1,5 +1,8 @@
 """Download and staging checks extract real functions; never run the installer."""
 from pathlib import Path
+import errno
+import os
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -7,17 +10,23 @@ from protocol import extract, SETUP
 
 
 class DownloadTests(unittest.TestCase):
-    def run_shell(self, names, body):
+    def run_shell(self, names, body, prepare=None, verify=None):
         with tempfile.TemporaryDirectory(prefix='ss2022-download-') as directory:
             fixture = Path(directory) / 'fixture.sh'
+            if prepare:
+                prepare(fixture.parent)
             fixture.write_text(SETUP + '\n' + '\n'.join(extract(name) for name in names) + '\n' + body)
             result = subprocess.run(['bash', str(fixture)], cwd=directory, text=True,
                                     capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            if verify:
+                verify(fixture.parent)
         return result
 
     def test_failed_preparation_never_stops_or_snapshots_service(self):
         self.run_shell(['install_flow'], r'''
+load_config() { printf '8388\tkey\tmethod\n'; }
+validate_existing_config_values() { :; }
 check_systemd() { :; }
 detect_os() { printf debian; }
 check_dependencies() { :; }
@@ -47,6 +56,8 @@ systemctl() { [[ "$1" != stop ]] || printf 'stop\n' >> calls; }
 stop_residual_processes() { printf 'processes\n' >> calls; }
 download_and_install() { printf 'install\n' >> calls; }
 manage_service() { :; }
+load_config() { printf '8388\tkey\tmethod\n'; }
+validate_existing_config_values() { :; }
 touch "$SYSTEMD_SERVICE_FILE" "$BINARY_PATH"
 (install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 1.25.0) || exit 80
 [[ $(cat calls) = $'prepare\nsnapshot\nstop\nprocesses\ninstall' ]]
@@ -75,20 +86,23 @@ stop_residual_processes() { [[ -e stopped ]] || exit 81; }
 download_and_install() { printf program > "$BINARY_PATH"; }
 create_systemd_service() { touch "$SYSTEMD_SERVICE_FILE"; }
 manage_service() { :; }
+load_config() { printf '8388\tkey\tmethod\n'; }
+validate_existing_config_values() { :; }
 (install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 1.25.0) || exit 80
 [[ -e stopped && -f "$SYSTEMD_SERVICE_FILE" ]]
 ''')
     def test_config_failure_cleans_secret_staging(self):
-        for fault in ('invalid-original', 'jq-write', 'chmod', 'rename'):
+        for fault in ('invalid-original', 'empty-original', 'multi-original', 'jq-write', 'metadata', 'rename'):
             with self.subTest(fault=fault):
                 self.run_shell(['write_config'], 'FAULT=' + fault + r'''
 mkdir -p "$INSTALL_DIR"
 printf '{"server_port":8388,"password":"old","method":"old"}\n' > "$CONFIG_PATH"
 [[ "$FAULT" != invalid-original ]] || printf invalid > "$CONFIG_PATH"
+[[ "$FAULT" != empty-original ]] || : > "$CONFIG_PATH"
+[[ "$FAULT" != multi-original ]] || printf 'null\n' >> "$CONFIG_PATH"
 cp "$CONFIG_PATH" expected
-jq() { if [[ "$FAULT" = jq-write && "$1" = -e ]]; then printf partial; return 1; fi; command jq "$@"; }
-chmod() { [[ "$FAULT" != chmod ]] || return 1; command chmod "$@"; }
-chown() { :; }
+jq() { if [[ "$FAULT" = jq-write ]]; then printf partial; return 1; fi; command jq "$@"; }
+cp() { [[ "$FAULT" != metadata ]] || return 1; command cp "$@"; }
 mv() { [[ "$FAULT" != rename ]] || return 1; command mv "$@"; }
 if (write_config 8389 AAAAAAAAAAAAAAAAAAAAAA== 2022-blake3-aes-128-gcm); then exit 80; fi
 cmp expected "$CONFIG_PATH"
@@ -115,6 +129,73 @@ mv() {
 if (download_and_install 1.25.0); then exit 80; fi
 [[ -z $(compgen -G "$BINARY_PATH.new.*") && -z $(compgen -G "$VERSION_FILE.new.*") ]]
 ''')
+
+    def test_atomic_replacements_reject_directory_targets(self):
+        for target in ('binary', 'version', 'config'):
+            with self.subTest(target=target):
+                self.run_shell(['download_and_install', 'write_config'], 'TARGET=' + target + r'''
+mkdir -p "$INSTALL_DIR"
+printf new-program > verified
+PREPARED_BINARY="$PWD/verified"
+chown() { :; }
+case "$TARGET" in
+    binary) dest=$BINARY_PATH;;
+    version) dest=$VERSION_FILE;;
+    config) dest=$CONFIG_PATH;;
+esac
+mkdir "$dest"
+printf keep > "$dest/control"
+warn() { printf '%s\n' "$1" >&2; }
+if [[ "$TARGET" = config ]]; then
+    if (write_config 8389 AAAAAAAAAAAAAAAAAAAAAA== 2022-blake3-aes-128-gcm) 2>error.log; then exit 80; fi
+    grep -q '配置路径不是普通文件' error.log
+else
+    if (download_and_install 1.25.0) 2>error.log; then exit 80; fi
+    grep -q '替换程序失败\|写入版本失败' error.log
+fi
+[[ $(<"$dest/control") = keep && $(find "$dest" -type f | wc -l) = 1 ]]
+[[ -z $(compgen -G "$dest.*.*") ]]
+''')
+
+    def test_config_edit_preserves_restricted_mode(self):
+        self.run_shell(['write_config'], r'''
+mkdir -p "$INSTALL_DIR"
+printf '{"server":"127.0.0.1","custom":true}\n' > "$CONFIG_PATH"
+chmod 600 "$CONFIG_PATH"
+write_config 8389 AAAAAAAAAAAAAAAAAAAAAA== 2022-blake3-aes-128-gcm
+[[ $(stat -c %a "$CONFIG_PATH") = 600 ]] || { printf 'config mode widened\n' >&2; exit 80; }
+jq -e '.server=="127.0.0.1" and .custom and .server_port==8389' "$CONFIG_PATH" >/dev/null
+''')
+
+    def test_config_edit_preserves_named_acl(self):
+        name = 'system.posix_acl_access'
+        # Linux POSIX ACL xattr: owner rw, named UID r, owning group none,
+        # mask r, other none. This requires no external setfacl binary.
+        acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *entry) for entry in (
+            (1, 6, 0xffffffff), (2, 4, 65534), (4, 0, 0xffffffff),
+            (16, 4, 0xffffffff), (32, 0, 0xffffffff),
+        ))
+
+        def prepare(root):
+            config = root / 'config/config.json'
+            config.parent.mkdir()
+            config.write_text('{}\n')
+            try:
+                os.setxattr(config, name, acl)
+            except OSError as exc:
+                if exc.errno == errno.EOPNOTSUPP:
+                    self.skipTest('fixture filesystem does not support POSIX ACLs')
+                raise
+
+        def verify(root):
+            config = root / 'config/config.json'
+            self.assertIn(name, os.listxattr(config))
+            self.assertEqual(os.getxattr(config, name), acl)
+
+        self.run_shell(['write_config'], r'''
+write_config 8389 AAAAAAAAAAAAAAAAAAAAAA== 2022-blake3-aes-128-gcm
+jq -e '.server_port == 8389' "$CONFIG_PATH" >/dev/null
+''', prepare=prepare, verify=verify)
 
     def test_prepared_archive_is_verified_before_use(self):
         for fault in ('none', 'no-newline', 'crlf', 'download', 'checksum', 'missing', 'unrunnable', 'wrong-version'):
