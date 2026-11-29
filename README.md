@@ -1,6 +1,6 @@
 # Shadowsocks 2022 一键安装脚本
 
-版本：`v26.11.28`
+版本：`v26.11.29`
 
 基于 [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) 的 Shadowsocks 2022 一键安装与管理脚本。
 

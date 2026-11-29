@@ -32,6 +32,8 @@ def run(case, fresh=False, active=True, dropin=False, orphan=False):
   (r/'system/ss-rust.service.d').symlink_to('absent')
  if case=='invalid_version_path':
   ver=r/'config/ver.txt'; ver.unlink(); ver.mkdir()
+ if case=='older_latest':
+  (r/'config/ver.txt').write_text('1.25.10\n')
  p=subprocess.run(['bash',str(ROOT/'harness.sh'),case],text=True,capture_output=True,timeout=10)
  (r/'stdout.log').write_text(p.stdout); (r/'stderr.log').write_text(p.stderr)
  assert p.returncode==0,(case,p.returncode,p.stderr)
@@ -148,6 +150,18 @@ def refuses_dangling_dropin():
 def refuses_invalid_version_path():
  refuses_unsafe_install_baseline('invalid_version_path','安装路径不是普通文件')
 
+def update_does_not_downgrade():
+ os.environ['TEST_LATEST_VERSION']='1.25.9'
+ try:
+  r,p=run('older_latest')
+ finally:
+  del os.environ['TEST_LATEST_VERSION']
+ assert not (r/'actions.log').exists() and not (r/'systemctl.log').exists(),p.stderr
+ assert (r/'config/ver.txt').read_text()=='1.25.10\n' and (r/'bin/ss-rust').read_text()=='OLD_BINARY\n'
+ assert (r/'active').exists() and '更新完成' not in p.stderr,p.stderr
+ r,p=run('stopped_update',active=False)
+ assert (r/'config/ver.txt').read_text()=='2.0.0\n' and '更新完成' in p.stderr,p.stderr
+
 def install_process_safety():
  r,p=run('foreign_install',fresh=True,orphan=True)
  assert (r/'orphan').exists(),'install killed unrelated same-name executable'
@@ -190,6 +204,6 @@ def regressions():
  assert not (r/'orphan').exists()
 
 if __name__=='__main__':
- for name in (sys.argv[1:] or ['metadata','orphan','rollback_orphans','dropin','retained_units','stopped_stale_unit','stability','fresh_restart_failure','linked_unit_rollback','invalid_uninstall_confirmation','config_rollback_scope','failed_config_write_leaves_running_service_alone','completed_config_rename_failure_restores_without_restart','refuses_keep_invalid_config','refuses_dangling_dropin','refuses_invalid_version_path','install_process_safety','regressions']):
+ for name in (sys.argv[1:] or ['metadata','orphan','rollback_orphans','dropin','retained_units','stopped_stale_unit','stability','fresh_restart_failure','linked_unit_rollback','invalid_uninstall_confirmation','config_rollback_scope','failed_config_write_leaves_running_service_alone','completed_config_rename_failure_restores_without_restart','refuses_keep_invalid_config','refuses_dangling_dropin','refuses_invalid_version_path','update_does_not_downgrade','install_process_safety','regressions']):
   globals()[name](); print('PASS',name)
  print('PASS',len(set(CASES)),'unique transaction scenarios')
