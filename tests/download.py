@@ -63,8 +63,8 @@ touch "$SYSTEMD_SERVICE_FILE" "$BINARY_PATH"
 [[ $(cat calls) = $'prepare\nsnapshot\nstop\nprocesses\ninstall' ]]
 ''')
 
-    def test_active_stale_unit_stops_before_unit_removal(self):
-        self.run_shell(['install_flow'], r'''
+    def test_active_stale_unit_stops_before_replacement_and_reloads_once(self):
+        self.run_shell(['install_flow', 'check_service_port'], r'''
 check_systemd() { :; }
 detect_os() { printf debian; }
 check_dependencies() { :; }
@@ -76,21 +76,35 @@ touch "$SYSTEMD_SERVICE_FILE"
 systemctl() {
     printf '%s\n' "$*" >> calls
     if [[ "$1" = stop ]]; then
-        [[ -f "$SYSTEMD_SERVICE_FILE" ]] || exit 81
+        [[ $(<"$SYSTEMD_SERVICE_FILE") = OLD ]] || exit 81
         touch stopped
     elif [[ "$1" = daemon-reload ]]; then
-        [[ -e stopped && ! -e "$SYSTEMD_SERVICE_FILE" ]] || exit 81
+        [[ -e stopped && $(<"$SYSTEMD_SERVICE_FILE") = NEW ]] || exit 81
     fi
 }
 stop_residual_processes() { [[ -e stopped ]] || exit 81; }
-download_and_install() { printf program > "$BINARY_PATH"; }
-create_systemd_service() { touch "$SYSTEMD_SERVICE_FILE"; }
+download_and_install() { [[ $(<"$SYSTEMD_SERVICE_FILE") = OLD ]] || exit 81; printf program > "$BINARY_PATH"; }
+create_systemd_service() { printf NEW > "$SYSTEMD_SERVICE_FILE"; systemctl daemon-reload; }
 manage_service() { :; }
 load_config() { printf '8388\tkey\tmethod\n'; }
 validate_existing_config_values() { :; }
+printf OLD > "$SYSTEMD_SERVICE_FILE"
 (install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 1.25.0) || exit 80
-[[ -e stopped && -f "$SYSTEMD_SERVICE_FILE" ]]
+[[ $(<calls) = $'stop ss-rust\ndaemon-reload' && $(<"$SYSTEMD_SERVICE_FILE") = NEW ]]
 ''')
+
+    def test_retained_low_port_rejected_before_rebuilding_stale_root_unit(self):
+        result = self.run_shell(['install_flow', 'check_service_port'], r'''
+check_systemd() { :; }; detect_os() { printf debian; }; check_dependencies() { :; }
+systemctl() { if [[ "$1" = --version ]]; then printf 'systemd 219\n'; else touch service-touched; return 91; fi; }
+load_config() { printf '443\tkey\tmethod\n'; }; validate_existing_config_values() { :; }
+enable_time_sync() { touch time-sync-touched; return 91; }
+printf 'User=root\n' > "$SYSTEMD_SERVICE_FILE"
+if (install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 1.25.0); then exit 80; fi
+[[ ! -e service-touched && ! -e time-sync-touched && $(<"$SYSTEMD_SERVICE_FILE") = 'User=root' ]]
+''')
+        self.assertIn('不支持非特权用户监听低端口', result.stderr)
+
     def test_config_failure_cleans_secret_staging(self):
         for fault in ('invalid-original', 'empty-original', 'multi-original', 'jq-write', 'metadata', 'rename'):
             with self.subTest(fault=fault):

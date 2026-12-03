@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本 v26.11.29
+# Shadowsocks Rust 2022 安装管理脚本 v26.12.04
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.11.29"
+readonly SCRIPT_VERSION="26.12.04"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -330,9 +330,9 @@ validate_port() {
 }
 
 check_service_port() {
-    local port="$1" version user
+    local port="$1" new_unit="${2:-false}" version user
     (( port < 1024 )) || return 0
-    if [[ -f "$SYSTEMD_SERVICE_FILE" ]]; then
+    if [[ "$new_unit" == false && -f "$SYSTEMD_SERVICE_FILE" ]]; then
         user=$(systemctl show ss-rust --property=User) || error "无法读取服务用户。"
         [[ "$user" != User= && "$user" != User=root ]] || return 0
     fi
@@ -774,9 +774,10 @@ write_config() {
     local port="$1"
     local password="$2"
     local method="$3"
+    local new_unit="${4:-false}"
     
     # 低端口需要 systemd 的 ambient capability 支持；保留已有 root 服务。
-    (( port >= 1024 )) || check_service_port "$port"
+    (( port >= 1024 )) || check_service_port "$port" "$new_unit"
     # 确保安装目录存在
     mkdir -p "$INSTALL_DIR" || { warn "创建安装目录失败。"; return 1; }
 
@@ -827,6 +828,7 @@ generate_config() {
     local port=${1:-}
     local password=${2:-}
     local method=${3:-$DEFAULT_ENCRYPTION_METHOD}
+    local new_unit="${4:-false}"
     local key_bytes
 
     if [[ -z "${3:-}" && -z "$port" ]]; then
@@ -886,13 +888,15 @@ generate_config() {
     validate_password "$password" "$key_bytes"
 
     # 写入新配置
-    write_config "$port" "$password" "$method" || error "写入配置失败。"
+    write_config "$port" "$password" "$method" "$new_unit" || error "写入配置失败。"
     success "配置文件已创建于 $CONFIG_PATH"
 }
 
 create_systemd_service() {
+    local staged
     info "正在创建 systemd 服务..."
-    cat > "$SYSTEMD_SERVICE_FILE" << EOF || error "写入服务失败。"
+    staged=$(mktemp "${SYSTEMD_SERVICE_FILE}.tmp.XXXXXX") || error "创建服务暂存文件失败。"
+    if ! cat > "$staged" << EOF
 [Unit]
 Description=Shadowsocks-rust Server Service
 After=network.target network-online.target
@@ -915,8 +919,14 @@ ProtectSystem=full
 [Install]
 WantedBy=multi-user.target
 EOF
-
-    chmod 644 "$SYSTEMD_SERVICE_FILE" || error "设置服务权限失败。"
+    then
+        rm -f -- "$staged" || true
+        error "写入服务失败。"
+    fi
+    if ! chmod 644 "$staged" || ! mv -fT -- "$staged" "$SYSTEMD_SERVICE_FILE"; then
+        rm -f -- "$staged" || true
+        error "替换服务文件失败。"
+    fi
     if ! systemctl daemon-reload; then
         error "systemd daemon-reload 失败。"
     fi
@@ -1090,7 +1100,7 @@ run_uninstall_logic() {
 
 install_flow() {
     local configure="$1" port="${2:-}" password="${3:-}" method="${4:-$DEFAULT_ENCRYPTION_METHOD}" version="${5:-}"
-    local os_type arch path config_line current_port current_password current_method
+    local os_type arch path config_line current_port current_password current_method new_unit=false
 
     check_systemd
     if [[ -L "$SYSTEMD_SERVICE_FILE" && ! -f "$SYSTEMD_SERVICE_FILE" ]]; then
@@ -1104,12 +1114,14 @@ install_flow() {
     for path in "$BINARY_PATH" "$VERSION_FILE" "$CONFIG_PATH" "$SYSTEMD_SERVICE_FILE"; do
         [[ ! -e "$path" || -f "$path" ]] || error "安装路径不是普通文件: $path"
     done
+    if [[ ! -f "$SYSTEMD_SERVICE_FILE" || ! -f "$BINARY_PATH" ]]; then new_unit=true; fi
     os_type=$(detect_os) || error "检测系统失败。"
     check_dependencies "$os_type" || error "检查依赖失败。"
     if [[ "$configure" == false ]]; then
         config_line=$(load_config) || return 1
         IFS=$'\t' read -r current_port current_password current_method <<< "$config_line"
         validate_existing_config_values "$current_port" "$current_password" "$current_method"
+        if [[ "$new_unit" == true ]]; then check_service_port "$current_port" true; fi
     fi
     enable_time_sync || error "时间同步失败，已中止安装。"
     arch=$(detect_arch) || error "检测架构失败。"
@@ -1121,26 +1133,21 @@ install_flow() {
         info "正在暂时停止旧服务，以安全替换程序..."
         systemctl stop ss-rust || error "无法停止旧服务，已中止操作。"
     fi
-    # 残留处理：unit 存在但程序不存在（中断的卸载/手动删除残留）→ 移除旧 unit，让下方重建正式服务
-    if [[ -f "$SYSTEMD_SERVICE_FILE" && ! -f "$BINARY_PATH" ]]; then
-        warn "检测到残留的 systemd 服务文件（程序不存在），正在移除并重新创建服务..."
-        rm -f "$SYSTEMD_SERVICE_FILE" || error "删除残留服务失败。"
-        systemctl daemon-reload >/dev/null 2>&1 || error "重载服务失败。"
+    # 缺少程序时重建残留 unit，但保留旧文件直到新 unit 可原子替换，避免回滚时无 unit 可停止。
+    if [[ "$new_unit" == true && -f "$SYSTEMD_SERVICE_FILE" ]]; then
+        warn "检测到残留的 systemd 服务文件（程序不存在），将重建服务。"
     fi
 
     stop_residual_processes || error "无法确认残留的 ss-rust 进程已停止，已中止操作。"
     download_and_install "$version" || error "安装程序失败。"
 
     if [[ "$configure" == true ]]; then
-        if [[ -n "$port" || -n "$password" ]]; then
-            generate_config "$port" "$password" "$method" || error "生成配置失败。"
-        else
-            # 交互安装必须不传第三个参数，否则 generate_config 会误判为已指定加密方式。
-            generate_config || error "生成配置失败。"
-        fi
+        # 交互安装不指定算法，保留算法选择提示。
+        if [[ -z "$port" && -z "$password" ]]; then method=""; fi
+        generate_config "$port" "$password" "$method" "$new_unit" || error "生成配置失败。"
     fi
-    # 仅首次安装时创建服务并设为自启；更新/重装保留用户既有的 unit 与自启状态。
-    if [[ ! -f "$SYSTEMD_SERVICE_FILE" ]]; then
+    # 新装或修复残留时发布 unit；完整安装的 unit 不变。
+    if [[ "$new_unit" == true ]]; then
         create_systemd_service || error "创建服务失败。"
     fi
     if [[ ( ! -f "${TMP_DIR}/old-service" && ! -L "${TMP_DIR}/old-service" ) || -f "${TMP_DIR}/was-active" ]]; then

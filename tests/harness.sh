@@ -45,12 +45,18 @@ systemctl() {
    else [[ -f "$RUN/active" ]]; fi ;;
  show) if [[ "$*" = *ActiveState* ]]; then
    if [[ -f "$RUN/active" ]]; then printf 'ActiveState=active\n'; else printf 'ActiveState=inactive\n'; fi
-  else printf 'MainPID=4242\n'; fi ;;
+ else printf 'MainPID=4242\n'; fi ;;
  is-enabled) if [[ -f "$RUN/enabled" ]]; then printf 'enabled\n'; else printf 'disabled\n'; return 1; fi ;;
- stop) [[ "$CASE" != fresh_stop_failure ]] || return 1; command rm -f "$RUN/active" ;;
+ stop)
+   if [[ "$CASE" == stale_unit_install_failure && ! -e "$SYSTEMD_SERVICE_FILE" ]]; then
+     : > "$RUN/stop-missing-unit"; return 1
+   fi
+   [[ "$CASE" != fresh_stop_failure ]] || return 1
+   command rm -f "$RUN/active" ;;
  disable) command rm -f "$RUN/enabled" ;;
  enable) : > "$RUN/enabled" ;;
  start|restart)
+   if [[ "$CASE" == stale_unit_install_failure && ! -f "$BINARY_PATH" ]]; then return 1; fi
    if [[ "$CASE" == restart_failure || "$CASE" == fresh_restart_failure || "$CASE" == restore_failure || "$CASE" == modify_restart_failure || "$CASE" == mode_rollback || "$CASE" == linked_unit_rollback ]]; then
      if [[ ! -f "$RUN/restart-failed" ]]; then : > "$RUN/restart-failed"; command rm -f "$RUN/active"; return 1; fi
    fi
@@ -74,6 +80,7 @@ validate_version() { :; }; check_port_available() { :; }; view_config() { :; }
 download_and_install() {
  printf 'download\n' >> "$RUN/actions.log"
  [[ "$CASE" != download_failure ]] || return 1
+ if [[ "$CASE" == stale_unit_install_failure ]]; then : > "$RUN/install-failed"; return 1; fi
  mkdir -p "$INSTALL_DIR"
  printf 'NEW_BINARY\n' > "$BINARY_PATH.new"
  mv "$BINARY_PATH.new" "$BINARY_PATH"
@@ -107,7 +114,7 @@ case "$CASE" in
  transient_active|inactive_after_restart|wrong_main)
  ( trap 'on_exit' EXIT; manage_service restart ) || true
  if systemctl is-active --quiet ss-rust; then printf 'POSTCHECK_ACTIVE\n'; else printf 'POSTCHECK_INACTIVE\n'; fi ;;
- stopped_stale_unit)
+ stopped_stale_unit|stale_unit_install_failure)
  command rm -f "$BINARY_PATH"
  ( trap 'on_exit' EXIT; install_flow true 8388 AAAAAAAAAAAAAAAAAAAAAA== "$DEFAULT_ENCRYPTION_METHOD" 2.0.0 ) || true ;;
  stopped_update|older_latest)

@@ -25,6 +25,7 @@ wait_service_stable() { :; }
    p=pathlib.Path(d)/'test.sh';p.write_text(setup+'\n'+'\n'.join(blocks)+'\n'+body)
    r=subprocess.run(['bash',str(p)],cwd=d,capture_output=True,text=True,timeout=10)
    self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+   return r
  def test_mainpid_legacy_output(self):
   self.run_case(['service_main_pid'], '''
 systemctl() { [[ "$*" != *--value* ]] || return 1; printf 'MainPID=12\\n'; }
@@ -214,13 +215,31 @@ if (write_config 443 key method); then exit 80; fi
 cmp expected "$CONFIG_PATH"
 [[ -z $(compgen -G "$CONFIG_PATH.tmp.*") ]]
 ''')
+ def test_stale_root_unit_cannot_exempt_new_nobody_unit_from_low_port_guard(self):
+  result = self.run_case(['check_service_port', 'write_config'], '''
+mkdir -p "$INSTALL_DIR"
+touch "$SYSTEMD_SERVICE_FILE"
+systemctl() { if [[ "$1" = show ]]; then printf 'User=root\\n'; else printf 'systemd 219\\n'; fi; }
+error() { printf '%s\\n' "$1" >&2; exit "${2:-1}"; }
+chown() { :; }
+write_config 443 key method false
+cp "$CONFIG_PATH" expected
+if (write_config 444 key method true); then printf 'stale root unit bypassed low-port guard\\n' >&2; exit 80; fi
+cmp expected "$CONFIG_PATH"
+''')
+  self.assertIn('不支持非特权用户监听低端口', result.stderr)
  def test_rebuilding_unit_keeps_existing_enablement(self):
   self.run_case(['create_systemd_service'], '''
 mkdir -p "$TMP_DIR"
 touch "$TMP_DIR/old-service"
+printf 'custom service\n' > custom.service
+ln -s custom.service "$SYSTEMD_SERVICE_FILE"
 systemctl() { if [[ "$1" = enable ]]; then touch enabled; fi; }
 create_systemd_service
-[[ -f "$SYSTEMD_SERVICE_FILE" && ! -e enabled ]]
+[[ -f "$SYSTEMD_SERVICE_FILE" && ! -L "$SYSTEMD_SERVICE_FILE" && ! -e enabled ]]
+[[ $(< custom.service) = 'custom service' ]]
+grep -Fxq "ExecStart=$BINARY_PATH -c $CONFIG_PATH" "$SYSTEMD_SERVICE_FILE"
+[[ $(stat -c %a "$SYSTEMD_SERVICE_FILE") = 644 ]]
 ''')
  def test_failed_enablement_query_aborts_before_transaction(self):
   self.run_case(['backup_install_state'], '''

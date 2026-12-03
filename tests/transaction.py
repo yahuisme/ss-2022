@@ -88,6 +88,15 @@ def stopped_stale_unit():
  assert not (r/'active').exists(),'rebuilding stopped stale unit started service'
  assert not (r/'enabled').exists(),'rebuilding stopped stale unit changed enablement'
 
+def active_stale_unit_rollback():
+ r,p=run('stale_unit_install_failure')
+ assert (r/'install-failed').exists() and '正在恢复原有安装' in p.stderr,p.stderr
+ assert not (r/'stop-missing-unit').exists(),p.stderr
+ assert not (r/'bin/ss-rust').exists()
+ assert (r/'system/ss-rust.service').read_bytes()==(r/'tmp/old-service').read_bytes()
+ assert not (r/'active').exists() and (r/'enabled').exists() and (r/'tmp/KEEP').exists(),p.stderr
+ assert 'restart ss-rust' in (r/'systemctl.log').read_text()
+
 def stability():
  r,p=run('transient_active')
  assert '[成功]' not in p.stderr,'transient active was reported as a successful restart'
@@ -204,6 +213,6 @@ def regressions():
  assert not (r/'orphan').exists()
 
 if __name__=='__main__':
- for name in (sys.argv[1:] or ['metadata','orphan','rollback_orphans','dropin','retained_units','stopped_stale_unit','stability','fresh_restart_failure','linked_unit_rollback','invalid_uninstall_confirmation','config_rollback_scope','failed_config_write_leaves_running_service_alone','completed_config_rename_failure_restores_without_restart','refuses_keep_invalid_config','refuses_dangling_dropin','refuses_invalid_version_path','update_does_not_downgrade','install_process_safety','regressions']):
+ for name in (sys.argv[1:] or ['metadata','orphan','rollback_orphans','dropin','retained_units','stopped_stale_unit','active_stale_unit_rollback','stability','fresh_restart_failure','linked_unit_rollback','invalid_uninstall_confirmation','config_rollback_scope','failed_config_write_leaves_running_service_alone','completed_config_rename_failure_restores_without_restart','refuses_keep_invalid_config','refuses_dangling_dropin','refuses_invalid_version_path','update_does_not_downgrade','install_process_safety','regressions']):
   globals()[name](); print('PASS',name)
  print('PASS',len(set(CASES)),'unique transaction scenarios')
