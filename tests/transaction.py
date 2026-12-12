@@ -22,12 +22,17 @@ def run(case, fresh=False, active=True, dropin=False, orphan=False):
  if dropin:
   d=r/'system/ss-rust.service.d'; d.mkdir(); (d/'override.conf').write_text('[Service]\nExecStart=/bin/true\n')
  if orphan: (r/'orphan').touch()
+ if case.startswith('legacy_'):
+  (r/'system/ss-rust.service').write_text('[Service]\nUser=nobody\n')
+  c.chmod(0o644); c.parent.chmod(0o700)
  if case=='linked_unit_rollback':
   unit=r/'system/ss-rust.service'; unit.rename(r/'system/custom.service'); unit.symlink_to('custom.service')
  if case=='modify_restart_failure':
   (r/'before-inodes').write_text(json.dumps({p:(r/p).stat().st_ino for p in ('bin/ss-rust','config/ver.txt','system/ss-rust.service')}))
  if case=='keep_invalid_config':
   (r/'config/config.json').write_text('{}\n{}\n')
+ if case.startswith('interactive_invalid_'):
+  c.write_text({'empty':'', 'broken':'{', 'multiple':'{}\n{}', 'array':'[]'}[case.split('_')[-1]])
  if case=='dangling_dropin':
   (r/'system/ss-rust.service.d').symlink_to('absent')
  if case=='invalid_version_path':
@@ -39,6 +44,41 @@ def run(case, fresh=False, active=True, dropin=False, orphan=False):
  assert p.returncode==0,(case,p.returncode,p.stderr)
  assert 'MENU_RETURNED' in p.stdout,(case,p.stdout,p.stderr)
  return r,p
+
+def legacy_access():
+ for case in ('legacy_update','legacy_rollback'):
+  r,p=run(case)
+  c=r/'config/config.json'
+  assert c.read_bytes()==(r/'tmp/old-config').read_bytes() and (r/'active').exists(),p.stderr
+  assert not (r/'tmp/KEEP').exists()
+  if case=='legacy_rollback':
+   assert (r/'restart-failed').exists() and '正在恢复' in p.stderr,p.stderr
+   assert c.stat().st_mode & 0o777 == 0o644 and c.parent.stat().st_mode & 0o777 == 0o700
+  else:
+   assert (r/'bin/ss-rust').read_text()=='NEW_BINARY\n' and not c.stat().st_mode & 0o007,p.stderr
+   assert c.parent.stat().st_mode & 0o777 == 0o710
+
+def interactive_install():
+ for kind in ('empty','broken','multiple','array'):
+  r,p=run('interactive_invalid_'+kind)
+  assert (r/'active').exists() and not (r/'systemctl.log').exists(),kind
+  assert '配置文件格式错误' in p.stderr and not (r/'tmp/old-config').exists(),kind
+  assert not (r/'actions.log').exists() and (r/'bin/ss-rust').read_text()=='OLD_BINARY\n',kind
+ for case in ('interactive_cancel','interactive_success','interactive_race'):
+  r,p=run(case)
+  assert 'prompt after stop' not in p.stderr and (r/'active').exists(),p.stderr
+  assert (r/'retried').exists() and '8391' in p.stderr,p.stderr
+  if case=='interactive_cancel':
+   assert '输入已终止' in p.stderr and not (r/'tmp/old-config').exists(),p.stderr
+   assert 'stop ss-rust' not in (r/'systemctl.log').read_text(),p.stderr
+  else:
+   assert (r/'ports').read_text().splitlines() == ['busy 8391','stopped 8388'],p.stderr
+   assert (r/'decodes').read_text().splitlines()==['decode'],p.stderr
+   if case=='interactive_race':
+    assert '端口 8388 已被占用' in p.stderr and '正在恢复' in p.stderr,p.stderr
+    assert (r/'bin/ss-rust').read_text()=='OLD_BINARY\n' and not (r/'tmp/KEEP').exists()
+   else:
+    assert '安装完成' in p.stderr and json.loads((r/'config/config.json').read_text())==config,p.stderr
 
 def metadata():
  r,p=run('mode_rollback')
@@ -213,6 +253,6 @@ def regressions():
  assert not (r/'orphan').exists()
 
 if __name__=='__main__':
- for name in (sys.argv[1:] or ['metadata','orphan','rollback_orphans','dropin','retained_units','stopped_stale_unit','active_stale_unit_rollback','stability','fresh_restart_failure','linked_unit_rollback','invalid_uninstall_confirmation','config_rollback_scope','failed_config_write_leaves_running_service_alone','completed_config_rename_failure_restores_without_restart','refuses_keep_invalid_config','refuses_dangling_dropin','refuses_invalid_version_path','update_does_not_downgrade','install_process_safety','regressions']):
+ for name in (sys.argv[1:] or ['interactive_install','legacy_access','metadata','orphan','rollback_orphans','dropin','retained_units','stopped_stale_unit','active_stale_unit_rollback','stability','fresh_restart_failure','linked_unit_rollback','invalid_uninstall_confirmation','config_rollback_scope','failed_config_write_leaves_running_service_alone','completed_config_rename_failure_restores_without_restart','refuses_keep_invalid_config','refuses_dangling_dropin','refuses_invalid_version_path','update_does_not_downgrade','install_process_safety','regressions']):
   globals()[name](); print('PASS',name)
  print('PASS',len(set(CASES)),'unique transaction scenarios')

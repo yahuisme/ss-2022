@@ -76,6 +76,7 @@ sleep() { :; }
 SYSTEMD_SERVICE_FILE="$TMPDIR/absent.service"; BINARY_PATH="$TMPDIR/absent-bin"
 CONFIG_PATH="$TMPDIR/absent-config"; VERSION_FILE="$TMPDIR/absent-version"
 DEFAULT_ENCRYPTION_METHOD=2022-blake3-aes-128-gcm
+check_service_port() { :; }; check_port_available() { :; }
 check_systemd() { :; }; detect_os() { echo debian; }; check_dependencies() { :; }
 detect_arch() { echo aarch64; }
 error() { echo "ERROR $*"; exit 1; }
@@ -177,6 +178,7 @@ check_root() { :; }; init_temp_dir() { :; }
 validate_port() { :; }; validate_password() { :; }; get_key_bytes() { echo 16; }
 has_installation_residue() { return 1; }
 info() { :; }; error() { echo "ERROR $*"; exit 1; }
+check_service_port() { :; }; check_port_available() { :; }
 check_systemd() { :; }; detect_os() { echo debian; }; check_dependencies() { :; }
 enable_time_sync() { echo NONINTERACTIVE_DEFAULT_SYNC; exit 42; }
 prepare_download() { echo UNEXPECTED_DOWNLOAD; exit 99; }

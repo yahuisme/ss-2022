@@ -2,7 +2,7 @@
 
 先完整审读 `install.sh` 与测试源码。**不要执行或 source 真实脚本入口（含 `--help`），不要在业务 VPS 上演练。** 测试只提取真实函数到普通私有 fixture；系统文件转至 scratch，服务、包、进程信号、网络和校时操作使用 mock。
 
-依赖 Bash、Python 3、jq、OpenSSL、coreutils、tar/xz、ShellCheck。以下命令使用共享 `hermes-tests.slice`（2,000,000,000 字节、禁用 swap），并在执行前核验当前进程实际所在 scope 及共享祖先的内核限额。先设置 `TMPDIR` 为私有 scratch 目录：
+依赖 Bash、Python 3.9+、jq、OpenSSL、coreutils、acl（getfacl/setfacl）、tar/xz、ShellCheck。权限用例需 root、支持 POSIX ACL 的 scratch，以及 nobody 和 daemon 账户。以下命令使用共享 `hermes-tests.slice`（2,000,000,000 字节、禁用 swap），并在执行前核验当前进程实际所在 scope 及共享祖先的内核限额。先设置 `TMPDIR` 为私有 scratch 目录：
 
 ```bash
 /opt/test-tools/bin/run-bounded-test env PYTHONDONTWRITEBYTECODE=1 bash -ec '

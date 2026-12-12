@@ -24,7 +24,7 @@ class NativeProtocol(unittest.TestCase):
                     key = base64.b64encode(bytes([251]) * size).decode()
                     with tempfile.TemporaryDirectory(prefix='ss2022-native-') as directory:
                         root = Path(directory)
-                        functions = '\n'.join(extract(n) for n in ('write_config', 'generate_ss_url'))
+                        functions = '\n'.join(extract(n) for n in ('protect_config', 'write_config', 'generate_ss_url'))
                         script = root/'fixture.sh'
                         script.write_text(SETUP+'\n'+functions+r'''
 chown() { :; }

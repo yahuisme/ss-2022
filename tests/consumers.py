@@ -14,6 +14,7 @@ class Consumers(unittest.TestCase):
             functions = '\n'.join(extract(name) for name in names)
             fixture.write_text(SETUP+'\n'+functions+r'''
 chown() { :; }
+check_dependencies() { exit 99; }
 systemctl() { printf 'UNEXPECTED systemctl\n' >&2; exit 99; }
 kill() { exit 99; }; pkill() { exit 99; }; pgrep() { exit 99; }
 apt-get() { exit 99; }; yum() { exit 99; }; curl() { exit 99; }
@@ -26,14 +27,17 @@ check_port_available() { printf '%s\n' "$*" >> "$PWD/ports"; }
             return result
 
     def test_real_generation_and_modification_switch_both_directions(self):
-        names = ['generate_config', 'write_config', 'validate_port', 'get_key_bytes',
-                 'decode_base64', 'validate_password', 'validate_config_values',
+        names = ['prompt_method', 'prompt_password', 'prompt_port', 'protect_config', 'write_config', 'validate_port', 'get_key_bytes',
+                 'decode_base64', 'validate_password',
                  'validate_existing_password', 'validate_existing_config_values',
                  'load_config', 'do_modify_config']
         self.run_shell(names, r'''
 key=AAAAAAAAAAAAAAAAAAAAAA==
-generate_config 65535 "$key" 2022-blake3-aes-128-gcm
-[[ $(stat -c %a "$CONFIG_PATH") = 644 ]]
+method=$(prompt_method <<< '1')
+port=$(prompt_port <<< '65535')
+password=$(prompt_password "$method" <<< "$key")
+write_config "$port" "$password" "$method" true
+[[ $(stat -c %a "$CONFIG_PATH") = 640 ]]
 jq -e '.server=="::" and .server_port==65535 and .password==$key and
        .method=="2022-blake3-aes-128-gcm" and .fast_open==false and
        .mode=="tcp_and_udp" and .timeout==300 and .no_delay==true' --arg key "$key" "$CONFIG_PATH" >/dev/null

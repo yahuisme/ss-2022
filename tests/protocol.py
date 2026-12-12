@@ -185,12 +185,12 @@ safe_curl() { return 1; }
 if get_public_ip; then exit 80; fi
 ''')
  def test_modify_port_probe_failure_aborts(self):
-  self.run_shell(['do_modify_config'],r'''
+  self.run_shell(['do_modify_config','prompt_method','prompt_port','validate_port'],r'''
 load_config() { printf '8388\tAAAAAAAAAAAAAAAAAAAAAA==\t2022-blake3-aes-128-gcm\n'; }
 validate_existing_config_values() { :; }
 get_key_bytes() { printf 16; }
 read() {
- if [[ "$*" = *current_method ]]; then builtin read "$@"; return; fi
+ if [[ "$*" != *' -p '* ]]; then builtin read "$@"; return; fi
  if [[ "$*" = *method_choice ]]; then method_choice='';
  elif [[ ! -e read-once ]]; then touch read-once; new_port=9000;
  else exit 81; fi
@@ -199,11 +199,11 @@ check_port_available() { exit 3; }
 if (do_modify_config); then exit 80; else [[ $? = 3 ]]; fi
 ''')
  def test_generate_port_probe_failure_is_not_occupied(self):
-  self.run_shell(['generate_config'],r'''
-read() { if [[ -e read-once ]]; then exit 81; fi; touch read-once; port=8388; }
+  self.run_shell(['prompt_port','validate_port'],r'''
+read() { if [[ -e read-once ]]; then exit 81; fi; touch read-once; new_port=8388; }
 get_key_bytes() { printf 16; }
 check_port_available() { exit 3; }
-if (generate_config '' '' 2022-blake3-aes-128-gcm); then exit 80; else [[ $? = 3 ]]; fi
+if (prompt_port); then exit 80; else [[ $? = 3 ]]; fi
 ''')
  def test_invalid_method_exit_two(self):
   self.run_shell(['main','get_key_bytes'],r'''
@@ -269,6 +269,35 @@ C_CYAN='' C_RESET='' C_YELLOW='' C_GREEN='' C_BLUE=''
 view_config 'ADDRESS'
 '''.replace('ADDRESS',address))
     self.assertIn('@'+address+':8388#',o.stderr)
+ def test_listener_filters_cache_lookup_and_explicit_addresses(self):
+  for listener,only,family in [('::','true',6),('2001:db8::2','false',6),('0.0.0.0','false',4)]:
+   with self.subTest(listener=listener):
+    self.run_shell(['decode_base64','validate_password','validate_existing_password',
+                    'validate_port','get_key_bytes','validate_existing_config_values',
+                    'validate_ipv4','validate_ipv6','load_config','generate_ss_url','get_public_ip','view_config'],
+                   f'listener={listener} only={only} family={family}\n'+r'''
+mkdir -p "$INSTALL_DIR"
+jq -n --arg server "$listener" --argjson only "$only" '{server:$server,ipv6_only:$only,server_port:8388,password:"AAAAAAAAAAAAAAAAAAAAAA==",method:"2022-blake3-aes-128-gcm"}' > "$CONFIG_PATH"
+hostname() { printf test-node; }
+draw_divider() { :; }; cprintf() { printf "$@"; }
+C_CYAN='' C_RESET='' C_YELLOW='' C_GREEN='' C_BLUE=''
+safe_curl() {
+ printf '%s\n' "$1" >> calls
+ case "$1" in https://api6.ipify.org) printf '2001:db8::1';; https://api.ipify.org) printf '198.51.100.7';; *) return 1;; esac
+}
+if [[ $family = 6 ]]; then good='[2001:db8::1]' bad=198.51.100.7 endpoint=https://api6.ipify.org
+else good=198.51.100.7 bad='[2001:db8::1]' endpoint=https://api.ipify.org; fi
+printf '%s\n' "$bad" > "$INSTALL_DIR/.public-ip"
+view_config 2>display
+grep -Fq "@$good:8388#" display || { printf 'incompatible cached address'; exit 80; }
+[[ $(<calls) = "$endpoint" && $(<"$INSTALL_DIR/.public-ip") = "$good" ]]
+view_config "$bad" 2>display
+if grep -q 'ss://' display; then exit 81; fi
+rm "$INSTALL_DIR/.public-ip"
+safe_curl() { printf '%s' "$bad"; }
+view_config 2>display
+if grep -q 'ss://' display || [[ -e "$INSTALL_DIR/.public-ip" ]]; then exit 82; fi
+''')
  def test_url_is_aead2022_sip002(self):
   for method,size in [('2022-blake3-aes-128-gcm',16),('2022-blake3-chacha20-poly1305',32)]:
    k=base64.b64encode(bytes([251])*size).decode()

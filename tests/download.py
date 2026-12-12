@@ -11,6 +11,8 @@ from protocol import extract, SETUP
 
 class DownloadTests(unittest.TestCase):
     def run_shell(self, names, body, prepare=None, verify=None):
+        if 'write_config' in names:
+            names = names + ['protect_config']
         with tempfile.TemporaryDirectory(prefix='ss2022-download-') as directory:
             fixture = Path(directory) / 'fixture.sh'
             if prepare:
@@ -57,6 +59,7 @@ stop_residual_processes() { printf 'processes\n' >> calls; }
 download_and_install() { printf 'install\n' >> calls; }
 manage_service() { :; }
 load_config() { printf '8388\tkey\tmethod\n'; }
+protect_config() { :; }
 validate_existing_config_values() { :; }
 touch "$SYSTEMD_SERVICE_FILE" "$BINARY_PATH"
 (install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 1.25.0) || exit 80
@@ -87,6 +90,7 @@ download_and_install() { [[ $(<"$SYSTEMD_SERVICE_FILE") = OLD ]] || exit 81; pri
 create_systemd_service() { printf NEW > "$SYSTEMD_SERVICE_FILE"; systemctl daemon-reload; }
 manage_service() { :; }
 load_config() { printf '8388\tkey\tmethod\n'; }
+protect_config() { :; }
 validate_existing_config_values() { :; }
 printf OLD > "$SYSTEMD_SERVICE_FILE"
 (install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 1.25.0) || exit 80
@@ -111,6 +115,7 @@ if (install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 1.25.0); then exit 80;
                 self.run_shell(['write_config'], 'FAULT=' + fault + r'''
 mkdir -p "$INSTALL_DIR"
 printf '{"server_port":8388,"password":"old","method":"old"}\n' > "$CONFIG_PATH"
+chmod 600 "$CONFIG_PATH"
 [[ "$FAULT" != invalid-original ]] || printf invalid > "$CONFIG_PATH"
 [[ "$FAULT" != empty-original ]] || : > "$CONFIG_PATH"
 [[ "$FAULT" != multi-original ]] || printf 'null\n' >> "$CONFIG_PATH"
@@ -169,6 +174,47 @@ else
 fi
 [[ $(<"$dest/control") = keep && $(find "$dest" -type f | wc -l) = 1 ]]
 [[ -z $(compgen -G "$dest.*.*") ]]
+''')
+
+    def test_service_alone_can_read_fresh_config(self):
+        import pwd
+        service = pwd.getpwnam('nobody')
+        for mask in ('022', '077'):
+            with self.subTest(mask=mask):
+                def verify(root):
+                    # Drop credentials inside a traversable model of /etc, not above private scratch.
+                    root.chmod(0o755)
+                    for uid, allowed in ((service.pw_uid, True), (12345, False)):
+                        result = subprocess.run(['bash', '-c', 'test -r config/config.json && test ! -w config/config.json && test ! -w config && cat config/config.json >/dev/null'],
+                                                cwd=root, user=uid, group=service.pw_gid, extra_groups=[])
+                        self.assertEqual(result.returncode == 0, allowed, (mask, uid))
+                        if not allowed:
+                            self.assertNotEqual(subprocess.run(['test', '-r', 'config/config.json'], cwd=root,
+                                                user=uid, group=service.pw_gid, extra_groups=[]).returncode, 0)
+                self.run_shell(['download_and_install', 'write_config'], 'umask '+mask+r'''
+printf new-program > verified
+PREPARED_BINARY="$PWD/verified"
+touch "$TMP_DIR/had-no-install-dir"
+download_and_install 1.25.0
+write_config 8389 AAAAAAAAAAAAAAAAAAAAAA== 2022-blake3-aes-128-gcm true
+''', verify=verify)
+
+    def test_custom_owner_and_effective_service_uid(self):
+        self.run_shell(['write_config'], r'''
+mkdir -m 755 "$INSTALL_DIR"
+touch "$SYSTEMD_SERVICE_FILE"
+systemctl() { [[ $* == 'show ss-rust --property=User' ]] || exit 99; printf 'User=daemon\n'; }
+printf '{}\n' > "$CONFIG_PATH"
+chmod 644 "$CONFIG_PATH"
+write_config 8389 AAAAAAAAAAAAAAAAAAAAAA== 2022-blake3-aes-128-gcm
+[[ $(stat -c '%u:%g:%a' "$CONFIG_PATH") == 0:0:640 ]]
+getfacl -cpn "$CONFIG_PATH" | grep -Fx "user:$(id -u daemon):r--"
+[[ $(stat -c '%u:%g:%a' "$INSTALL_DIR") == 0:0:755 ]]
+setfacl -b "$CONFIG_PATH"
+chown 12345:12346 "$CONFIG_PATH"
+chmod 640 "$CONFIG_PATH"
+write_config 8390 AAAAAAAAAAAAAAAAAAAAAA== 2022-blake3-aes-128-gcm
+[[ $(stat -c '%u:%g:%a' "$CONFIG_PATH") == 12345:12346:640 ]]
 ''')
 
     def test_config_edit_preserves_restricted_mode(self):

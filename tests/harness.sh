@@ -8,7 +8,7 @@ source "$ROOT/actual-functions.sh"
 TMP_DIR="$RUN/tmp"; INSTALL_DIR="$RUN/config"; BINARY_PATH="$RUN/bin/ss-rust"; CONFIG_PATH="$INSTALL_DIR/config.json"; VERSION_FILE="$INSTALL_DIR/ver.txt"; SYSTEMD_SERVICE_FILE="$RUN/system/ss-rust.service"
 BACKUP_ACTIVE=false; INSTALL_COMMITTED=false
 DEFAULT_ENCRYPTION_METHOD=2022-blake3-aes-128-gcm
-AES_KEY_BYTES=16; CHACHA_KEY_BYTES=32; MIN_PORT=1; MAX_PORT=65535
+DEFAULT_PORT=8388; AES_KEY_BYTES=16; CHACHA_KEY_BYTES=32; MIN_PORT=1; MAX_PORT=65535
 SERVICE_START_ATTEMPTS=5; SERVICE_START_WAIT=0
 C_RESET=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_BLUE=''; C_CYAN=''; C_MAGENTA=''
 # Every mutable filesystem operand is constrained to this scratch case.
@@ -43,7 +43,9 @@ systemctl() {
      [[ $n -le 2 ]]
    elif [[ "$CASE" == inactive_after_restart ]]; then return 3
    else [[ -f "$RUN/active" ]]; fi ;;
- show) if [[ "$*" = *ActiveState* ]]; then
+ show) if [[ "$*" = *property=User* ]]; then
+   if [[ $CASE = legacy_* ]]; then printf 'User=nobody\n'; else printf 'User=root\n'; fi
+ elif [[ "$*" = *ActiveState* ]]; then
    if [[ -f "$RUN/active" ]]; then printf 'ActiveState=active\n'; else printf 'ActiveState=inactive\n'; fi
  else printf 'MainPID=4242\n'; fi ;;
  is-enabled) if [[ -f "$RUN/enabled" ]]; then printf 'enabled\n'; else printf 'disabled\n'; return 1; fi ;;
@@ -57,7 +59,7 @@ systemctl() {
  enable) : > "$RUN/enabled" ;;
  start|restart)
    if [[ "$CASE" == stale_unit_install_failure && ! -f "$BINARY_PATH" ]]; then return 1; fi
-   if [[ "$CASE" == restart_failure || "$CASE" == fresh_restart_failure || "$CASE" == restore_failure || "$CASE" == modify_restart_failure || "$CASE" == mode_rollback || "$CASE" == linked_unit_rollback ]]; then
+   if [[ "$CASE" == legacy_rollback || "$CASE" == restart_failure || "$CASE" == fresh_restart_failure || "$CASE" == restore_failure || "$CASE" == modify_restart_failure || "$CASE" == mode_rollback || "$CASE" == linked_unit_rollback ]]; then
      if [[ ! -f "$RUN/restart-failed" ]]; then : > "$RUN/restart-failed"; command rm -f "$RUN/active"; return 1; fi
    fi
    : > "$RUN/active" ;;
@@ -76,20 +78,51 @@ yum() { exit 99; }; curl() { exit 99; }; wget() { exit 99; }
 detect_os() { printf debian; }; detect_arch() { printf aarch64; }
 check_dependencies() { :; }; enable_time_sync() { printf 'time-sync\n' >> "$RUN/actions.log"; }; get_latest_version() { printf '%s\n' "${TEST_LATEST_VERSION:-2.0.0}"; }
 prepare_download() { printf 'prepare\n' >> "$RUN/actions.log"; [[ "$CASE" != download_failure ]]; }
-validate_version() { :; }; check_port_available() { :; }; view_config() { :; }
+validate_version() { :; }; view_config() { :; }
+check_port_available() {
+ if [[ -f "$RUN/active" ]]; then
+  printf 'busy %s\n' "$1" >> "$RUN/ports"
+  if [[ $CASE = interactive_* && ( $1 = 8388 || $1 = 8391 ) ]]; then error "端口 $1 已被占用"; fi
+ else
+  printf 'stopped %s\n' "$1" >> "$RUN/ports"
+  if [[ $CASE = interactive_race ]]; then error "端口 $1 已被占用"; fi
+ fi
+}
 download_and_install() {
  printf 'download\n' >> "$RUN/actions.log"
  [[ "$CASE" != download_failure ]] || return 1
  if [[ "$CASE" == stale_unit_install_failure ]]; then : > "$RUN/install-failed"; return 1; fi
- mkdir -p "$INSTALL_DIR"
+ [[ -d $INSTALL_DIR ]] || mkdir -m 700 "$INSTALL_DIR"
  printf 'NEW_BINARY\n' > "$BINARY_PATH.new"
  mv "$BINARY_PATH.new" "$BINARY_PATH"
  printf '%s\n' "$1" > "$VERSION_FILE"
 }
-generate_config() { write_config 8388 AAAAAAAAAAAAAAAAAAAAAA== "$DEFAULT_ENCRYPTION_METHOD"; }
+base64() {
+ if [[ ${1:-} = --decode ]]; then printf 'decode\n' >> "$RUN/decodes"; fi
+ command base64 "$@"
+}
 # Redirect only prompt reads; real TSV parsing still uses builtin read.
 # shellcheck disable=SC2162 # Delegate the caller's original parsing options.
-read() { if [[ "$*" == *' -p '* || "$*" == '-p '* ]]; then local dest="${!#}"; case "$dest" in method_choice|new_password_input) printf -v "$dest" '';; new_port) printf -v "$dest" '8390';; choice|keep_choice) printf -v "$dest" '%s' "${CONFIRM_REPLY:-y}";; *) return 99;; esac; else builtin read "$@"; fi; }
+read() {
+ if [[ "$*" != *' -p '* && "$*" != '-p '* ]]; then builtin read "$@"; return; fi
+ local dest="${!#}" reply=''
+ if [[ $CASE = interactive_* ]]; then
+  [[ -f "$RUN/active" ]] || { printf 'prompt after stop\n' >&2; exit 98; }
+  case "$dest" in
+   choice) reply=y;; keep_choice) reply=n;; method_choice) reply=1;;
+   port|new_port)
+    if [[ $CASE = interactive_invalid_* ]]; then reply=8390
+    elif [[ ! -e "$RUN/retried" ]]; then touch "$RUN/retried"; reply=8391; else reply=8388; fi;;
+   password_input|new_password_input)
+    if [[ $CASE = interactive_cancel ]]; then return 1; fi
+    reply=AAAAAAAAAAAAAAAAAAAAAA==;;
+   *) exit 99;;
+  esac
+ else
+  case "$dest" in method_choice|new_password_input) :;; new_port|port) reply=8390;; choice|keep_choice) reply=${CONFIRM_REPLY:-y};; *) return 99;; esac
+ fi
+ printf -v "$dest" '%s' "$reply"
+}
 CASE="$1"
 case "$CASE" in
  rollback_orphan_missing_unit|rollback_orphan_existing_unit)
@@ -119,11 +152,11 @@ case "$CASE" in
  ( trap 'on_exit' EXIT; install_flow true 8388 AAAAAAAAAAAAAAAAAAAAAA== "$DEFAULT_ENCRYPTION_METHOD" 2.0.0 ) || true ;;
  stopped_update|older_latest)
  ( trap 'on_exit' EXIT; do_update ) || true ;;
-keep_invalid_config)
+keep_invalid_config|interactive_*)
  ( trap 'on_exit' EXIT; do_install ) || true ;;
 dangling_dropin|invalid_version_path)
  ( trap 'on_exit' EXIT; install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 2.0.0 ) || true ;;
- backup_failure|download_failure|restart_failure|restore_failure|mode_rollback|linked_unit_rollback)
+ legacy_*|backup_failure|download_failure|restart_failure|restore_failure|mode_rollback|linked_unit_rollback)
  ( trap 'on_exit' EXIT; install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 2.0.0 ) || true ;;
  fresh_success|fresh_restart_failure|stale_dropin_success)
  ( trap 'on_exit' EXIT; install_flow true 8388 AAAAAAAAAAAAAAAAAAAAAA== "$DEFAULT_ENCRYPTION_METHOD" 2.0.0 ) || true ;;

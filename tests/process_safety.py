@@ -9,6 +9,8 @@ class Review(unittest.TestCase):
  def run_case(self,names,body):
   if {'backup_install_state','run_uninstall_logic'}.intersection(names):
    names=list(dict.fromkeys(names+['service_active_state']))
+  if 'write_config' in names:
+   names = names + ['protect_config']
   if 'manage_service' in names:
    names=list(dict.fromkeys(names+['wait_service_stable','service_main_pid']))
   with tempfile.TemporaryDirectory(prefix='ss2022-independent-',dir=ROOT) as d:
@@ -240,6 +242,7 @@ create_systemd_service
 [[ $(< custom.service) = 'custom service' ]]
 grep -Fxq "ExecStart=$BINARY_PATH -c $CONFIG_PATH" "$SYSTEMD_SERVICE_FILE"
 [[ $(stat -c %a "$SYSTEMD_SERVICE_FILE") = 644 ]]
+if grep -q '^ExecReload=' "$SYSTEMD_SERVICE_FILE"; then printf 'unsupported reload directive'; exit 80; fi
 ''')
  def test_failed_enablement_query_aborts_before_transaction(self):
   self.run_case(['backup_install_state'], '''

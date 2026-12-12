@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本 v26.12.04
+# Shadowsocks Rust 2022 安装管理脚本 v26.12.13
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.12.04"
+readonly SCRIPT_VERSION="26.12.13"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -112,6 +112,9 @@ restore_install_state() {
             rm -f "$target" || failed=true
         fi
     done
+    if [[ ${DIR_ACL_CHANGED:-false} == true ]]; then
+        setfacl -b "$INSTALL_DIR" || failed=true
+    fi
     if [[ "$scope" == install && -f "${TMP_DIR}/had-no-install-dir" && -d "$INSTALL_DIR" ]]; then
         rmdir "$INSTALL_DIR" || failed=true
     fi
@@ -163,6 +166,7 @@ backup_install_state() {
     BACKUP_ACTIVE=false
     BACKUP_SCOPE=${1:-install}
     CONFIG_RESTART_ATTEMPTED=false
+    DIR_ACL_CHANGED=false
     if [[ -f "${TMP_DIR}/KEEP" ]]; then
         error "有未恢复的备份，请先处理: $TMP_DIR"
     fi
@@ -384,14 +388,6 @@ get_key_bytes() {
     esac
 }
 
-validate_config_values() {
-    local port="$1" password="$2" method="$3" key_bytes
-
-    validate_port "$port"
-    key_bytes=$(get_key_bytes "$method") || error "获取密钥长度失败。"
-    validate_password "$password" "$key_bytes"
-}
-
 # 宽松校验：用于读取/更新既有配置，不强制规范 Base64（shadowsocks-rust 运行时接受无填充 key），
 # 避免用户手动修改过的合法配置阻断更新、修改或查看。
 validate_existing_password() {
@@ -465,27 +461,34 @@ validate_ipv6() {
 
 get_public_ip() {
     local cached_ip="" cache_file="${INSTALL_DIR}/.public-ip" staged ip service family
+    local only=${1:-dual}
     # 缓存可选；不读取链接，不把失败的时间查询当成新鲜缓存。
     if [[ ! -L "$cache_file" && -f "$cache_file" && -r "$cache_file" &&
           -n "$(find "$cache_file" -mmin -1440 -print 2>/dev/null)" ]]; then
         cached_ip=$(<"$cache_file") || cached_ip=""
     fi
-    if validate_ipv4 "$cached_ip" || { [[ "$cached_ip" == \[*\] ]] && validate_ipv6 "${cached_ip:1:${#cached_ip}-2}"; }; then
+    if { [[ $only != 6 ]] && validate_ipv4 "$cached_ip"; } ||
+       { [[ $only != 4 && "$cached_ip" == \[*\] ]] && validate_ipv6 "${cached_ip:1:${#cached_ip}-2}"; }; then
         echo "$cached_ip"
         return 0
     fi
 
     info "正在查询公网IP地址..."
     for service in https://api.ipify.org https://ip.sb https://api6.ipify.org https://ipv6.ip.sb; do
-        [[ "$service" != https://api6.ipify.org ]] || warn "未能获取公网 IPv4 地址，正在尝试获取 IPv6..."
+        case "$service" in
+            https://api6.ipify.org|https://ipv6.ip.sb) family=6 ;;
+            *) family=4 ;;
+        esac
+        [[ $only == dual || $family == "$only" ]] || continue
+        if [[ $only == dual && $service == https://api6.ipify.org ]]; then
+            warn "未能获取公网 IPv4 地址，正在尝试获取 IPv6..."
+        fi
         ip=$(safe_curl "$service" | tr -d '[:space:]') || continue
-        if [[ "$service" == https://api6.ipify.org || "$service" == https://ipv6.ip.sb ]]; then
+        if [[ $family == 6 ]]; then
             validate_ipv6 "$ip" || continue
-            family=6
             ip="[$ip]"
         else
             validate_ipv4 "$ip" || continue
-            family=4
         fi
         # 同目录原子替换，不跟随旧链接；目录/不可写缓存不影响有效地址。
         if staged=$(mktemp "${cache_file}.XXXXXX" 2>/dev/null); then
@@ -609,6 +612,10 @@ check_dependencies() {
             missing_deps+=("$dep")
         fi
     done
+
+    if ! command -v setfacl >/dev/null || ! command -v getfacl >/dev/null; then
+        missing_deps+=(acl)
+    fi
 
     # ss and netstat are interchangeable for the port probe; install ss only
     # when neither tool is available on a minimal system.
@@ -749,7 +756,7 @@ download_and_install() {
     local version="$1"
     [[ -n "${PREPARED_BINARY:-}" && -f "$PREPARED_BINARY" ]] || error "缺少已验证的程序。"
     # 先准备临时文件，再原子替换，避免写入中断留下损坏二进制。
-    mkdir -p "$INSTALL_DIR" || error "创建安装目录失败。"
+    [[ -d "$INSTALL_DIR" ]] || mkdir -m 700 "$INSTALL_DIR" || error "创建安装目录失败。"
     local new_binary
     new_binary=$(mktemp "${BINARY_PATH}.new.XXXXXX") || error "创建临时文件失败。"
     if ! install -m 755 "$PREPARED_BINARY" "$new_binary" || ! mv -fT "$new_binary" "$BINARY_PATH"; then
@@ -770,6 +777,49 @@ download_and_install() {
 }
 
 # --- 配置写入函数 ---
+# 仅接管新文件或旧版 root:root 0644 默认权限。自定义权限及命名 ACL 原样保留。
+protect_config() {
+    local target=$1 new_unit=$2 attrs acl="" user=nobody uid
+    if [[ -f "$CONFIG_PATH" ]]; then
+        attrs=$(stat -c '%u:%g:%a:%h' "$CONFIG_PATH") || return 1
+        if [[ $attrs == 0:0:644:1 ]]; then
+            acl=$(getfacl -cpsn "$CONFIG_PATH") || return 1
+        fi
+        if [[ $attrs != 0:0:644:1 || -n $acl ]]; then
+            [[ $target == "$CONFIG_PATH" ]] && return 0
+            cp --attributes-only --preserve=mode,ownership -- "$CONFIG_PATH" "$target"
+            return
+        fi
+    fi
+    if [[ $new_unit == false && -f "$SYSTEMD_SERVICE_FILE" ]]; then
+        user=$(systemctl show ss-rust --property=User) || return 1
+        [[ $user == User=* && $user != *$'\n'* ]] || return 1
+        user=${user#User=}
+    fi
+    uid=$(id -u -- "${user:-root}") || return 1
+    [[ $uid =~ ^[0-9]+$ ]] || return 1
+    # 只给服务 UID 读权限，不给共享的 nobody 组；root 服务无需额外授权。
+    acl='u::rw-,g::---,o::---'
+    if [[ $uid != 0 ]]; then acl+=",u:$uid:r--"; fi
+    if [[ $target != "$CONFIG_PATH" ]]; then chown root:root "$target" || return 1; fi
+    setfacl --set "$acl" "$target" || return 1
+    [[ $uid != 0 ]] || return 0
+
+    if [[ ${BACKUP_SCOPE:-install} == install && -f ${TMP_DIR}/had-no-install-dir ]]; then
+        setfacl --set "u::rwx,u:$uid:--x,g::---,o::---" "$INSTALL_DIR"
+        return
+    fi
+    # 旧版在严格 umask 下可能无法穿越目录；不改链接、自定义属主或已有 ACL。
+    attrs=$(stat -c '%u:%g:%a' "$INSTALL_DIR") || return 1
+    if [[ $attrs == 0:0:700 || $attrs == 0:0:750 ]]; then
+        acl=$(getfacl -cpsn "$INSTALL_DIR") || return 1
+        if [[ -z $acl ]]; then
+            DIR_ACL_CHANGED=true
+            setfacl -m "u:$uid:--x" "$INSTALL_DIR" || return 1
+        fi
+    fi
+}
+
 write_config() {
     local port="$1"
     local password="$2"
@@ -779,7 +829,7 @@ write_config() {
     # 低端口需要 systemd 的 ambient capability 支持；保留已有 root 服务。
     (( port >= 1024 )) || check_service_port "$port" "$new_unit"
     # 确保安装目录存在
-    mkdir -p "$INSTALL_DIR" || { warn "创建安装目录失败。"; return 1; }
+    [[ -d "$INSTALL_DIR" ]] || mkdir -m 700 "$INSTALL_DIR" || { warn "创建安装目录失败。"; return 1; }
 
     # 同一次读取校验并合并原配置；暂存失败不替换原文件。
     local tmp_config source=/dev/null existing=false
@@ -792,9 +842,8 @@ write_config() {
         existing=true
     fi
     tmp_config=$(mktemp "${CONFIG_PATH}.tmp.XXXXXX") || { warn "创建临时文件失败。"; return 1; }
-    if ! jq -se --argjson existing "$existing" \
+    if ! SS_CONFIG_KEY="$password" jq -se --argjson existing "$existing" \
         --argjson server_port "$port" \
-        --arg password "$password" \
         --arg method "$method" \
         '(if $existing then
             if length == 1 and (.[0] | type == "object") then .[0] else error("expected one JSON object") end
@@ -805,14 +854,8 @@ write_config() {
             "timeout": 300,
             "no_delay": true
         } end)
-        | .server_port = $server_port | .password = $password | .method = $method' \
-        "$source" > "$tmp_config" || ! {
-            if [[ "$existing" == true ]]; then
-                cp --attributes-only --preserve=mode,ownership -- "$source" "$tmp_config"
-            else
-                chown root:root "$tmp_config" && chmod 644 "$tmp_config"
-            fi
-        }; then
+        | .server_port = $server_port | .password = env.SS_CONFIG_KEY | .method = $method' \
+        "$source" > "$tmp_config" || ! protect_config "$tmp_config" "$new_unit"; then
         rm -f "$tmp_config" || true
         return 1
     fi
@@ -824,72 +867,66 @@ write_config() {
     fi
 }
 
-generate_config() {
-    local port=${1:-}
-    local password=${2:-}
-    local method=${3:-$DEFAULT_ENCRYPTION_METHOD}
-    local new_unit="${4:-false}"
-    local key_bytes
+prompt_method() {
+    local current=${1:-} method_choice hint='默认: 1'
+    [[ -z $current ]] || hint='回车保留'
+    printf '%s\n' "  1. 2022-blake3-aes-128-gcm" "  2. 2022-blake3-chacha20-poly1305" "  有 AES 加速优先 AES，否则选 ChaCha。" >&2
+    while true; do
+        read -r -p " -> 加密方式 [1-2] ($hint): " method_choice < /dev/tty || error "输入已终止。"
+        case "$method_choice" in
+            '') echo "${current:-$DEFAULT_ENCRYPTION_METHOD}"; return ;;
+            1) echo '2022-blake3-aes-128-gcm'; return ;;
+            2) echo '2022-blake3-chacha20-poly1305'; return ;;
+            *) warn "无效的加密方式选项，请输入 1、2 或直接回车。" ;;
+        esac
+    done
+}
 
-    if [[ -z "${3:-}" && -z "$port" ]]; then
-        printf '%s\n' "  1. 2022-blake3-aes-128-gcm" "  2. 2022-blake3-chacha20-poly1305" "  有 AES 加速优先 AES，否则选 ChaCha。" >&2
-        read -r -p " -> 加密方式 [1-2] (默认: 1): " method_choice < /dev/tty || error "输入已终止。"
-        [[ "$method_choice" == "2" ]] && method="2022-blake3-chacha20-poly1305"
-        [[ -z "$method_choice" || "$method_choice" == "1" || "$method_choice" == "2" ]] || error "无效的加密方式选项"
-    fi
+prompt_port() {
+    local current=${1:-} in_use=${2:-} new_port hint="默认: ${DEFAULT_PORT}"
+    [[ -z $current ]] || hint="当前: $current"
+    while true; do
+        read -r -p " -> 请输入端口 [${MIN_PORT}-${MAX_PORT}] ($hint): " new_port < /dev/tty || error "输入已终止。"
+        new_port=${new_port:-${current:-$DEFAULT_PORT}}
+        if ! ( validate_port "$new_port" ) 2>/dev/null; then
+            warn "输入无效，请输入一个 ${MIN_PORT} 到 ${MAX_PORT} 之间的数字。"
+            continue
+        fi
+        if [[ $new_port == "$in_use" ]] || ( check_port_available "$new_port" ) 2>/dev/null; then
+            echo "$new_port"
+            return
+        else
+            [[ $? -ne 3 ]] || error "无法查询 TCP/UDP 监听状态，请检查 ss 或 netstat。" 3
+            warn "端口 ${new_port} 已被占用，请换一个端口。"
+        fi
+    done
+}
+
+prompt_password() {
+    local method=$1 current_method=${2:-} current_password=${3:-} key_bytes new_password_input
+    local hint='回车随机'
     key_bytes=$(get_key_bytes "$method") || error "获取密钥长度失败。"
-
-    info "正在生成配置文件..."
-    info "使用加密方式: ${method}"
-
-    # 端口验证和输入
-    if [[ -z "$port" ]]; then
-        while true; do
-            read -r -p " -> 请输入端口 [${MIN_PORT}-${MAX_PORT}] (默认: ${DEFAULT_PORT}): " port < /dev/tty || error "输入已终止。"
-            port=${port:-$DEFAULT_PORT}
-            if [[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le $MAX_PORT ]]; then
-                if ( check_port_available "$port" 2>/dev/null ); then
-                    break
-                else
-                    local port_status=$?
-                    [[ "$port_status" -ne 3 ]] || error "无法查询 TCP/UDP 监听状态，请检查 ss 或 netstat。" 3
-                fi
-                warn "端口 ${port} 已被占用，请换一个端口。"
-            else
-                warn "输入无效，请输入一个 ${MIN_PORT} 到 ${MAX_PORT} 之间的数字。"
-            fi
-        done
-    else
-        info "使用指定的端口: $port"
-        validate_port "$port"
-        check_port_available "$port"
+    if [[ -n $current_method ]]; then
+        hint='回车保留，切换加密方式时回车则随机生成；random 随机'
     fi
-
-    # 密码验证和输入（校验失败可重新输入，与端口输入一致）
-    if [[ -z "$password" ]]; then
-        while true; do
-            read -r -s -p " -> 密钥 (${key_bytes} 字节的规范 Base64，输入不回显；回车随机): " password_input < /dev/tty || error "输入已终止。"
-            printf '\n' >&2
-            if [[ -z "$password_input" ]]; then
-                info "为 ${method} 生成 ${key_bytes} 字节随机密码..."
-                password=$(openssl rand -base64 "$key_bytes") || error "生成随机密码失败。"
-                success "已生成随机密码。"
-                break
-            fi
-            if ( validate_password "$password_input" "$key_bytes" ) 2>/dev/null; then
-                password="$password_input"
-                break
-            fi
-            warn "密码无效：必须是 ${key_bytes} 字节的规范 Base64 编码（可留空随机生成）。"
-        done
-    else
-        info "使用指定的密码。"
-    fi
-    validate_password "$password" "$key_bytes"
-
-    # 写入新配置
-    write_config "$port" "$password" "$method" "$new_unit" || error "写入配置失败。"
-    success "配置文件已创建于 $CONFIG_PATH"
+    while true; do
+        read -r -s -p " -> 密钥 (${key_bytes} 字节的规范 Base64，输入不回显；$hint): " new_password_input < /dev/tty || error "输入已终止。"
+        printf '\n' >&2
+        if [[ $method == "$current_method" && ( -z $new_password_input || $new_password_input == "$current_password" ) ]]; then
+            # 原密钥已按原算法验证，保留无填充格式。
+            printf '%s\n' "$current_password"
+            return
+        fi
+        if [[ -z $new_password_input || ( -n $current_method && $new_password_input == random ) ]]; then
+            new_password_input=$(openssl rand -base64 "$key_bytes") || error "生成随机密码失败。"
+            validate_password "$new_password_input" "$key_bytes"
+            success "已生成随机密码。"
+            break
+        fi
+        if ( validate_password "$new_password_input" "$key_bytes" ) 2>/dev/null; then break; fi
+        warn "密码无效：必须是 ${key_bytes} 字节的规范 Base64 编码。"
+    done
+    printf '%s\n' "$new_password_input"
 }
 
 create_systemd_service() {
@@ -907,7 +944,6 @@ Type=simple
 User=nobody
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart=$BINARY_PATH -c $CONFIG_PATH
-ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535
@@ -1100,7 +1136,7 @@ run_uninstall_logic() {
 
 install_flow() {
     local configure="$1" port="${2:-}" password="${3:-}" method="${4:-$DEFAULT_ENCRYPTION_METHOD}" version="${5:-}"
-    local os_type arch path config_line current_port current_password current_method new_unit=false
+    local os_type arch path config_line current_port="" current_password current_method new_unit=false
 
     check_systemd
     if [[ -L "$SYSTEMD_SERVICE_FILE" && ! -f "$SYSTEMD_SERVICE_FILE" ]]; then
@@ -1122,6 +1158,24 @@ install_flow() {
         IFS=$'\t' read -r current_port current_password current_method <<< "$config_line"
         validate_existing_config_values "$current_port" "$current_password" "$current_method"
         if [[ "$new_unit" == true ]]; then check_service_port "$current_port" true; fi
+    else
+        # 命令行参数已在 main 校验。交互重装允许沿用运行中的端口，停机后再确认。
+        if [[ -z $port ]]; then
+            # 重配仍会合并旧配置中的其他字段；无法合并时不能停掉运行中的服务。
+            if [[ -f $CONFIG_PATH || -L $CONFIG_PATH ]]; then
+                current_port=$(jq -ser 'if length == 1 and (.[0] | type == "object") then
+                    (.[0].server_port | numbers) // "" else error("invalid config") end' "$CONFIG_PATH" 2>/dev/null) ||
+                    error "配置文件格式错误，无法合并，请先检查 $CONFIG_PATH。"
+                if [[ ! -f $SYSTEMD_SERVICE_FILE ]] || ! systemctl is-active --quiet ss-rust; then current_port=""; fi
+            fi
+            method=$(prompt_method) || exit $?
+            info "使用加密方式: ${method}"
+            port=$(prompt_port '' "$current_port") || exit $?
+            password=$(prompt_password "$method") || exit $?
+        else
+            check_port_available "$port"
+        fi
+        check_service_port "$port" "$new_unit"
     fi
     enable_time_sync || error "时间同步失败，已中止安装。"
     arch=$(detect_arch) || error "检测架构失败。"
@@ -1142,9 +1196,11 @@ install_flow() {
     download_and_install "$version" || error "安装程序失败。"
 
     if [[ "$configure" == true ]]; then
-        # 交互安装不指定算法，保留算法选择提示。
-        if [[ -z "$port" && -z "$password" ]]; then method=""; fi
-        generate_config "$port" "$password" "$method" "$new_unit" || error "生成配置失败。"
+        check_port_available "$port"
+        write_config "$port" "$password" "$method" "$new_unit" || error "写入配置失败。"
+        success "配置文件已创建于 $CONFIG_PATH"
+    else
+        protect_config "$CONFIG_PATH" "$new_unit" || error "设置配置权限失败，请检查服务用户及 ACL 支持。"
     fi
     # 新装或修复残留时发布 unit；完整安装的 unit 不变。
     if [[ "$new_unit" == true ]]; then
@@ -1237,7 +1293,7 @@ load_config() {
 
 do_modify_config() {
     info "加载当前配置..."
-    local current_port current_password current_method key_bytes new_port new_password config_line
+    local current_port current_password current_method new_port new_password config_line
     config_line=$(load_config) || return 1
     IFS=$'\t' read -r current_port current_password current_method <<< "$config_line"
     validate_existing_config_values "$current_port" "$current_password" "$current_method"
@@ -1249,72 +1305,10 @@ do_modify_config() {
     echo ""
     info "请输入新配置 (直接回车则保留当前值)"
 
-    local new_method method_choice
-    printf '%s\n' "  1. 2022-blake3-aes-128-gcm" "  2. 2022-blake3-chacha20-poly1305" "  有 AES 加速优先 AES，否则选 ChaCha。" >&2
-    while true; do
-        read -r -p " -> 加密方式 [1-2] (回车保留): " method_choice < /dev/tty || error "输入已终止。"
-        if [[ -z "$method_choice" ]]; then
-            new_method="$current_method"
-            break
-        elif [[ "$method_choice" = "1" ]]; then
-            new_method="2022-blake3-aes-128-gcm"
-            break
-        elif [[ "$method_choice" = "2" ]]; then
-            new_method="2022-blake3-chacha20-poly1305"
-            break
-        else
-            warn "无效的加密方式选项，请输入 1、2 或直接回车。"
-        fi
-    done
-    key_bytes=$(get_key_bytes "$new_method") || error "获取密钥长度失败。"
-
-    # 端口输入和验证
-    while true; do
-        read -r -p " -> 新端口 [${MIN_PORT}-${MAX_PORT}] (当前: ${current_port}): " new_port < /dev/tty || error "输入已终止。"
-        new_port=${new_port:-$current_port}
-        if [[ "$new_port" =~ ^[1-9][0-9]{0,4}$ && "$new_port" -le $MAX_PORT ]]; then
-            if [[ "$new_port" != "$current_port" ]]; then
-                if ( check_port_available "$new_port" 2>/dev/null ); then
-                    :
-                else
-                    local port_status=$?
-                    [[ "$port_status" -ne 3 ]] || error "无法查询 TCP/UDP 监听状态，请检查 ss 或 netstat。" 3
-                    warn "端口 ${new_port} 已被占用，请换一个端口。"
-                    continue
-                fi
-            fi
-            break
-        else
-            warn "输入无效，请输入一个 ${MIN_PORT} 到 ${MAX_PORT} 之间的数字。"
-        fi
-    done
-
-    # 密码输入和验证
-    info "新密钥须为 ${key_bytes} 字节的规范 Base64；回车保留，切换加密方式时回车则随机生成。"
-    read -r -s -p " -> 新密钥 (输入不回显；random 随机): " new_password_input < /dev/tty || error "输入已终止。"
-    printf '\n' >&2
-    if [[ -z "$new_password_input" ]]; then
-        if [[ "$new_method" != "$current_method" ]]; then
-            info "加密方式已更改，正在生成符合新加密方式的随机密码..."
-            new_password=$(openssl rand -base64 "$key_bytes") || error "生成随机密码失败。"
-            success "已生成新的随机密码。"
-        else
-            new_password=$current_password
-        fi
-    elif [[ "$new_password_input" == "random" ]]; then
-        info "正在生成新的随机密码..."
-        new_password=$(openssl rand -base64 "$key_bytes") || error "生成随机密码失败。"
-        success "已生成新密钥。"
-    else
-        new_password=$new_password_input
-    fi
-
-    # 密码未变时沿用宽松校验：无填充等 ss-rust 运行时接受的合法 key 不应阻断仅改端口/方法
-    if [[ "$new_password" == "$current_password" ]]; then
-        validate_existing_config_values "$new_port" "$new_password" "$new_method"
-    else
-        validate_config_values "$new_port" "$new_password" "$new_method"
-    fi
+    local new_method
+    new_method=$(prompt_method "$current_method") || exit $?
+    new_port=$(prompt_port "$current_port" "$current_port") || exit $?
+    new_password=$(prompt_password "$new_method" "$current_method" "$current_password") || exit $?
 
     # 检查是否有变化
     if [[ "$new_port" == "$current_port" && "$new_password" == "$current_password" && "$new_method" == "$current_method" ]]; then
@@ -1322,14 +1316,22 @@ do_modify_config() {
         return
     fi
 
-    # 写入新配置
+    # 旧版安装可能尚未安装 ACL 工具；自定义权限不需要迁移。
+    if { ! command -v getfacl >/dev/null || ! command -v setfacl >/dev/null; } &&
+       [[ $(stat -c '%u:%g:%a:%h' "$CONFIG_PATH") == 0:0:644:1 ]]; then
+        local os_type
+        os_type=$(detect_os) || error "检测系统失败。"
+        check_dependencies "$os_type" || error "检查依赖失败。"
+    fi
+    # 输入期间端口可能已被占用。
+    if [[ $new_port != "$current_port" ]]; then check_port_available "$new_port"; fi
     backup_install_state config || error "备份失败。"
     info "正在写入新配置..."
     if write_config "$new_port" "$new_password" "$new_method"; then
         :
     else
         # 仅确定未替换时解除回滚；可能已换入的配置由退出处理恢复。
-        if [[ $? -eq 1 ]]; then BACKUP_ACTIVE=false; fi
+        if [[ $? -eq 1 && $DIR_ACL_CHANGED == false ]]; then BACKUP_ACTIVE=false; fi
         error "写入配置失败。"
     fi
 
@@ -1363,19 +1365,27 @@ generate_ss_url() {
 # shellcheck disable=SC2120
 view_config() {
     local ip_address="${1:-}"
-    local port password method node_name ss_link config_line listen_address
+    local port password method node_name ss_link config_line listen_address ipv6_only only=dual
     config_line=$(load_config) || return 1
     IFS=$'\t' read -r port password method <<< "$config_line"
     validate_existing_config_values "$port" "$password" "$method"
     node_name="$(hostname)-ss2022"
 
-    [[ -n "$ip_address" ]] || ip_address=$(get_public_ip) || ip_address=""
-    if [[ -n "$ip_address" && "$ip_address" == *:* && "$ip_address" != \[*\] ]]; then
+    # 全零 IPv6 通配地址在未指定 ipv6_only 时支持双栈。
+    local listener
+    listener=$(jq -r '[(.ipv6_only == true), (.server // "")] | @tsv' "$CONFIG_PATH") || return 1
+    IFS=$'\t' read -r ipv6_only listen_address <<< "$listener"
+    if validate_ipv4 "$listen_address"; then
+        only=4
+    elif [[ $ipv6_only == true || ( $listen_address == *:* && ${listen_address//[0:]/} != '' ) ]]; then
+        only=6
+    fi
+    [[ -n "$ip_address" ]] || ip_address=$(get_public_ip "$only") || ip_address=""
+    if [[ "$ip_address" == *:* && "$ip_address" != \[*\] ]]; then
         ip_address="[$ip_address]"
     fi
-    listen_address=$(jq -r '.server // empty' "$CONFIG_PATH") || return 1
-    if [[ "$ip_address" == \[*\] ]] && validate_ipv4 "$listen_address"; then
-        warn "当前配置仅监听 IPv4，不能生成 IPv6 链接；请手动填写 IPv4 地址。"
+    if [[ ( $only == 4 && $ip_address == *:* ) || ( $only == 6 && -n $ip_address && $ip_address != *:* ) ]]; then
+        warn "当前配置仅监听 IPv${only}，请手动填写 IPv${only} 地址。"
         ip_address=""
     fi
 
