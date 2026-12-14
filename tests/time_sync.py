@@ -99,6 +99,7 @@ backup_install_state() { echo SNAPSHOT; exit 99; }
     def test_menu_time_sync_returns_after_failure(self):
         with tempfile.TemporaryDirectory(prefix='ss2022-time-menu-') as tmp:
             script = 'set -euo pipefail\n' + function('main_menu').replace('< /dev/tty', '< /dev/null') + r'''
+BINARY_PATH="$TMPDIR/bin"; SYSTEMD_SERVICE_FILE="$TMPDIR/unit"; CONFIG_PATH="$TMPDIR/conf"
 VERSION_FILE="$TMPDIR/absent-version"; TMP_DIR="$TMPDIR"; SCRIPT_VERSION=test
 C_CYAN=''; C_RESET=''; C_YELLOW=''; C_GREEN=''; C_RED=''; C_MAGENTA=''
 cprintf() { printf "$@"; }; draw_divider() { :; }
@@ -180,6 +181,7 @@ has_installation_residue() { return 1; }
 info() { :; }; error() { echo "ERROR $*"; exit 1; }
 check_service_port() { :; }; check_port_available() { :; }
 check_systemd() { :; }; detect_os() { echo debian; }; check_dependencies() { :; }
+detect_arch() { echo aarch64; }
 enable_time_sync() { echo NONINTERACTIVE_DEFAULT_SYNC; exit 42; }
 prepare_download() { echo UNEXPECTED_DOWNLOAD; exit 99; }
 main --port 8388 --password AAAAAAAAAAAAAAAAAAAAAA==

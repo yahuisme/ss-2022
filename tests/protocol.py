@@ -211,10 +211,11 @@ check_root() { :; }
 if (main --method invalid); then exit 80; else [[ $? = 2 ]]; fi
 ''')
  def test_port_queries_fail_closed(self):
-  for tcp,udp,net,good in [(0,0,1,True),(1,0,1,False),(0,1,1,False),(1,1,0,True),(1,1,1,False)]:
-   self.run_shell(['check_port_available'],f'''ss() {{ [[ "$*" = *-ltn* ]] && return {tcp}; return {udp}; }}
+  for probe,net,good in [(0,1,True),(1,1,False),(1,0,True)]:
+   self.run_shell(['check_port_available'],f'''ss() {{ echo "$*" >> probes; return {probe}; }}
 netstat() {{ return {net}; }}
-if (check_port_available 8388); then {'true' if good else 'exit 80'}; else {'exit 80' if good else 'true'}; fi''')
+if (check_port_available 8388); then {'true' if good else 'exit 80'}; else {'exit 80' if good else 'true'}; fi
+[[ $(<probes) == '-H -lntu sport = :8388' ]]''')
  def test_port_occupied_rejected(self):
   for which in ['ss','netstat']:
    stub='ss() { printf "LISTEN 0 128 *:8388 *:*\\n"; }; netstat() { return 0; }' if which=='ss' else 'ss() { return 1; }; netstat() { printf "tcp 0 0 :::8388 :::* LISTEN\\n"; }'

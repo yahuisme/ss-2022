@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本 v26.12.13
+# Shadowsocks Rust 2022 安装管理脚本 v26.12.14
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.12.13"
+readonly SCRIPT_VERSION="26.12.14"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -237,12 +237,6 @@ error() {
     local msg="$1"
     local code="${2:-1}"
     cprintf '%b[错误]%b %s\n' "$C_RED" "$C_RESET" "$msg" >&2
-    # 根据错误内容提供简单建议
-    case "$msg" in
-        *"网络"*|*"下载"*) cprintf '%b[提示]%b 检查网络连接或更换DNS\n' "$C_YELLOW" "$C_RESET" >&2 ;;
-        *"权限"*|*"root"*) cprintf '%b[提示]%b 请使用 sudo 运行脚本\n' "$C_YELLOW" "$C_RESET" >&2 ;;
-        *"端口"*) cprintf '%b[提示]%b 尝试使用其他端口号\n' "$C_YELLOW" "$C_RESET" >&2 ;;
-    esac
     exit "$code"
 }
 
@@ -310,11 +304,9 @@ check_tty() {
 
 # --- 端口可用性检查 ---
 check_port_available() {
-    local port="$1" tcp udp listeners occupied
-    if command -v ss >/dev/null 2>&1 &&
-       tcp=$(ss -H -ltn "sport = :$port" 2>/dev/null) &&
-       udp=$(ss -H -lun "sport = :$port" 2>/dev/null); then
-        [[ -z "$tcp$udp" ]] || error "端口 ${port} 已被占用，请选择其他端口。"
+    local port="$1" listeners occupied
+    if listeners=$(ss -H -lntu "sport = :$port" 2>/dev/null); then
+        [[ -z $listeners ]] || error "端口 ${port} 已被占用，请选择其他端口。"
         return 0
     fi
     # Older ss may not support -H; a successful netstat query covers both protocols.
@@ -1152,6 +1144,7 @@ install_flow() {
     done
     if [[ ! -f "$SYSTEMD_SERVICE_FILE" || ! -f "$BINARY_PATH" ]]; then new_unit=true; fi
     os_type=$(detect_os) || error "检测系统失败。"
+    arch=$(detect_arch) || return 1
     check_dependencies "$os_type" || error "检查依赖失败。"
     if [[ "$configure" == false ]]; then
         config_line=$(load_config) || return 1
@@ -1178,7 +1171,6 @@ install_flow() {
         check_service_port "$port" "$new_unit"
     fi
     enable_time_sync || error "时间同步失败，已中止安装。"
-    arch=$(detect_arch) || error "检测架构失败。"
     version=${version:-$(get_latest_version)} || error "获取版本失败。"
     # 网络、校验、解压和可执行性检查完成后，才快照并停用现有服务。
     prepare_download "$version" "$arch" || error "准备程序失败。"
@@ -1193,10 +1185,10 @@ install_flow() {
     fi
 
     stop_residual_processes || error "无法确认残留的 ss-rust 进程已停止，已中止操作。"
+    if [[ "$configure" == true ]]; then check_port_available "$port"; fi
     download_and_install "$version" || error "安装程序失败。"
 
     if [[ "$configure" == true ]]; then
-        check_port_available "$port"
         write_config "$port" "$password" "$method" "$new_unit" || error "写入配置失败。"
         success "配置文件已创建于 $CONFIG_PATH"
     else
@@ -1422,19 +1414,22 @@ view_config() {
 
 main_menu() {
     while true; do
-        clear >/dev/null 2>&1 || true
         cprintf '%b\n' "${C_CYAN} Shadowsocks-rust 管理脚本${C_RESET}"
         cprintf '%b\n' "${C_YELLOW} Version: v${SCRIPT_VERSION}${C_RESET}"
         draw_divider
 
-        local status_info
-        if [[ -f "$VERSION_FILE" ]]; then
-            local version="v$(cat "$VERSION_FILE")"
-            if systemctl is-active --quiet ss-rust 2>/dev/null; then
-                status_info="${C_GREEN}${version} (运行中)${C_RESET}"
+        local status_info version active
+        if [[ -f $BINARY_PATH && -f $SYSTEMD_SERVICE_FILE && -f $CONFIG_PATH && -f $VERSION_FILE ]] &&
+           version=$(<"$VERSION_FILE") && [[ -n $version ]]; then
+            if ! active=$(service_active_state); then
+                status_info="${C_YELLOW}v${version} (状态未知)${C_RESET}"
+            elif [[ $active == true ]]; then
+                status_info="${C_GREEN}v${version} (运行中)${C_RESET}"
             else
-                status_info="${C_YELLOW}${version} (已停止)${C_RESET}"
+                status_info="${C_YELLOW}v${version} (已停止)${C_RESET}"
             fi
+        elif [[ -e $BINARY_PATH || -e $SYSTEMD_SERVICE_FILE || -e $CONFIG_PATH || -e $VERSION_FILE ]]; then
+            status_info="${C_YELLOW}安装不完整，请检查程序、服务和配置${C_RESET}"
         else
             status_info="${C_RED}未安装${C_RESET}"
         fi

@@ -25,6 +25,29 @@ class DownloadTests(unittest.TestCase):
                 verify(fixture.parent)
         return result
 
+    def test_unsupported_arch_before_packages_or_time_sync(self):
+        result = self.run_shell(['install_flow', 'detect_arch'], r'''
+check_systemd() { :; }; detect_os() { printf debian; }; uname() { printf unsupported; }
+check_dependencies() { touch packages; }; enable_time_sync() { touch clock; }
+load_config() { printf '8388\tkey\tmethod\n'; }; validate_existing_config_values() { :; }
+check_service_port() { :; }
+if (install_flow false); then exit 80; fi
+[[ ! -e packages && ! -e clock ]]
+''')
+        self.assertIn('不支持的CPU架构', result.stderr)
+
+    def test_busy_port_after_stop_precedes_binary_replacement(self):
+        self.run_shell(['install_flow'], r'''
+check_systemd() { :; }; detect_os() { printf debian; }; detect_arch() { printf aarch64; }
+check_dependencies() { :; }; check_service_port() { :; }; enable_time_sync() { :; }
+prepare_download() { :; }; backup_install_state() { touch was-active; }
+systemctl() { [[ $1 == stop ]] && touch stopped; }; stop_residual_processes() { :; }
+check_port_available() { if [[ -e stopped ]]; then touch busy; exit 1; fi; }
+download_and_install() { touch replaced; }
+if (install_flow true 8388 key method 1.25.0); then exit 80; fi
+[[ -e busy && ! -e replaced ]]
+''')
+
     def test_failed_preparation_never_stops_or_snapshots_service(self):
         self.run_shell(['install_flow'], r'''
 load_config() { printf '8388\tkey\tmethod\n'; }
@@ -99,6 +122,7 @@ printf OLD > "$SYSTEMD_SERVICE_FILE"
 
     def test_retained_low_port_rejected_before_rebuilding_stale_root_unit(self):
         result = self.run_shell(['install_flow', 'check_service_port'], r'''
+detect_arch() { printf aarch64; }
 check_systemd() { :; }; detect_os() { printf debian; }; check_dependencies() { :; }
 systemctl() { if [[ "$1" = --version ]]; then printf 'systemd 219\n'; else touch service-touched; return 91; fi; }
 load_config() { printf '443\tkey\tmethod\n'; }; validate_existing_config_values() { :; }
