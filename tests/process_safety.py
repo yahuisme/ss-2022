@@ -268,7 +268,7 @@ if (backup_install_state); then exit 80; fi
 ''')
  def test_mainpid_identity(self):
   self.run_case(['service_main_pid'],'''systemctl() { printf 'MainPID=12\\n'; }; readlink() { printf '%s\\n' "$BINARY_PATH"; }; [[ $(service_main_pid) == 12 ]]
-readlink() { printf '%s (deleted)\\n' "$BINARY_PATH"; }; [[ $(service_main_pid) == 12 ]]
+readlink() { printf '%s (deleted)\\n' "$BINARY_PATH"; }; if service_main_pid; then echo 'obsolete executable passed startup check'; exit 80; fi
 readlink() { printf '/foreign\\n'; }; if service_main_pid; then exit 80; fi
 systemctl() { printf '0\\n'; }; if service_main_pid; then exit 80; fi
 systemctl() { return 1; }; if service_main_pid; then exit 80; fi

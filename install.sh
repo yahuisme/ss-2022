@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本 v26.12.14
+# Shadowsocks Rust 2022 安装管理脚本 v26.12.17
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.12.14"
+readonly SCRIPT_VERSION="26.12.17"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -972,7 +972,8 @@ service_main_pid() {
     [[ "$pid" =~ ^MainPID=([1-9][0-9]*)$ ]] || return 1
     pid=${BASH_REMATCH[1]}
     exe=$(readlink "/proc/$pid/exe") || return 1
-    [[ "$exe" == "$BINARY_PATH" || "$exe" == "$BINARY_PATH (deleted)" ]] || return 1
+    # 已删除的程序仍属于待清理的残留进程，但不能证明启动成功。
+    [[ "$exe" == "$BINARY_PATH" ]] || return 1
     printf '%s\n' "$pid"
 }
 
