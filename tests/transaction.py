@@ -7,7 +7,7 @@ os.environ['SS_TEST_ROOT']=str(ROOT)
 shutil.copyfile(HERE/'harness.sh',ROOT/'harness.sh')
 config={'server_port':8388,'password':'AAAAAAAAAAAAAAAAAAAAAA==','method':'2022-blake3-aes-128-gcm','custom':{'keep':True}}
 CASES=[]
-def run(case, fresh=False, active=True, dropin=False, orphan=False):
+def run(case, fresh=False, active=True, dropin=False, orphan=False, version='1.0.0'):
  CASES.append(case)
  subprocess.run(['python3',str(HERE/'build_harness.py')],check=True,stdout=subprocess.DEVNULL)
  r=ROOT/'runs'/case
@@ -15,7 +15,7 @@ def run(case, fresh=False, active=True, dropin=False, orphan=False):
  for d in ['tmp','bin','system']: (r/d).mkdir(parents=True,exist_ok=True)
  (r/'tty').touch()
  if not fresh:
-  (r/'config').mkdir(); (r/'bin/ss-rust').write_text('OLD_BINARY\n'); (r/'config/ver.txt').write_text('1.0.0\n')
+  (r/'config').mkdir(); (r/'bin/ss-rust').write_text('OLD_BINARY\n'); (r/'config/ver.txt').write_text(version+'\n')
   c=r/'config/config.json'; c.write_text(json.dumps(config)); c.chmod(0o600)
   (r/'system/ss-rust.service').write_text('[Service]\nUser=root\nExecStart='+str(r/'bin/ss-rust')+'\n')
   if active: (r/'active').touch(); (r/'enabled').touch()
@@ -208,7 +208,7 @@ def update_does_not_downgrade():
  assert not (r/'actions.log').exists() and not (r/'systemctl.log').exists(),p.stderr
  assert (r/'config/ver.txt').read_text()=='1.25.10\n' and (r/'bin/ss-rust').read_text()=='OLD_BINARY\n'
  assert (r/'active').exists() and '更新完成' not in p.stderr,p.stderr
- r,p=run('stopped_update',active=False)
+ r,p=run('stopped_update',active=False,version='2.0.0-rc.1')
  assert (r/'config/ver.txt').read_text()=='2.0.0\n' and '更新完成' in p.stderr,p.stderr
 
 def install_process_safety():

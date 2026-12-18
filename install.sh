@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本 v26.12.17
+# Shadowsocks Rust 2022 安装管理脚本 v26.12.18
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.12.17"
+readonly SCRIPT_VERSION="26.12.18"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -1251,7 +1251,7 @@ do_update() {
         return
     fi
     # sort -V 中 ~ 排在正式版之前；将预发行后缀按此规则比较。
-    if ! LC_ALL=C sort -CV <<< "${current_version/-/~}"$'\n'"${latest_version/-/~}"; then
+    if ! LC_ALL=C sort -CV <<< "${current_version/-/\~}"$'\n'"${latest_version/-/\~}"; then
         warn "未能确认 v$latest_version 高于已安装的 v$current_version，保留现有版本。"
         return
     fi
