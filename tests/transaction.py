@@ -37,8 +37,9 @@ def run(case, fresh=False, active=True, dropin=False, orphan=False, version='1.0
   (r/'system/ss-rust.service.d').symlink_to('absent')
  if case=='invalid_version_path':
   ver=r/'config/ver.txt'; ver.unlink(); ver.mkdir()
- if case=='older_latest':
-  (r/'config/ver.txt').write_text('1.25.10\n')
+ if case in ('older_latest','stopped_update'):
+  actual='1.25.10' if case=='older_latest' else version
+  binary=r/'bin/ss-rust'; binary.write_text(f'#!/bin/sh\necho shadowsocks {actual}\n'); binary.chmod(0o755)
  p=subprocess.run(['bash',str(ROOT/'harness.sh'),case],text=True,capture_output=True,timeout=10)
  (r/'stdout.log').write_text(p.stdout); (r/'stderr.log').write_text(p.stderr)
  assert p.returncode==0,(case,p.returncode,p.stderr)
@@ -206,7 +207,7 @@ def update_does_not_downgrade():
  finally:
   del os.environ['TEST_LATEST_VERSION']
  assert not (r/'actions.log').exists() and not (r/'systemctl.log').exists(),p.stderr
- assert (r/'config/ver.txt').read_text()=='1.25.10\n' and (r/'bin/ss-rust').read_text()=='OLD_BINARY\n'
+ assert (r/'config/ver.txt').read_text()=='1.0.0\n' and 'shadowsocks 1.25.10' in (r/'bin/ss-rust').read_text()
  assert (r/'active').exists() and '更新完成' not in p.stderr,p.stderr
  r,p=run('stopped_update',active=False,version='2.0.0-rc.1')
  assert (r/'config/ver.txt').read_text()=='2.0.0\n' and '更新完成' in p.stderr,p.stderr

@@ -315,6 +315,24 @@ fi
 [[ ! -e "$BINARY_PATH" && ! -e "$VERSION_FILE" && ! -e "$CONFIG_PATH" ]]
 ''')
 
+    def test_menu_exit_cleans_only_its_release_on_success_or_failure(self):
+        self.run_shell(['prepare_download', 'on_exit'], r'''
+BACKUP_ACTIVE=false INSTALL_COMMITTED=false
+mkdir release.keep; touch KEEP
+printf '#!/bin/sh\necho shadowsocks 1.25.0\n' > ssserver
+tar -cJf payload.tar.xz ssserver; sha256sum payload.tar.xz > payload.sha256
+download_file() {
+    [[ $mode != fail ]] || return 1
+    if [[ $2 = *.sha256 ]]; then cp payload.sha256 "$1"; else cp payload.tar.xz "$1"; fi
+}
+for mode in ok fail; do
+    rc=0
+    (trap on_exit EXIT; prepare_download 1.25.0 aarch64-unknown-linux-musl) || rc=$?
+    if [[ $mode == ok ]]; then [[ $rc == 0 ]]; else [[ $rc != 0 ]]; fi
+    [[ -f KEEP && $(compgen -G 'release.*') == release.keep ]]
+done
+''')
+
     def test_old_extraction_cannot_satisfy_missing_member(self):
         self.run_shell(['prepare_download'], r'''
 printf '#!/bin/sh\nprintf "shadowsocks 1.25.0\\n"\n' > "$TMP_DIR/ssserver"

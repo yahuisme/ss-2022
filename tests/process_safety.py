@@ -97,15 +97,16 @@ if (backup_install_state); then exit 80; fi
 [[ $(<"$TMP_DIR/old-config") = recovery && ! -e "$TMP_DIR/was-active" ]]
 ''')
  def test_menu_distinguishes_partial_install_and_unknown_state(self):
-  self.run_case(['main_menu','service_active_state'],r'''
+  self.run_case(['main_menu','service_active_state','installed_version','validate_version'],r'''
 mkdir -p "$TMP_DIR" "$INSTALL_DIR"; touch "$BINARY_PATH"
 SCRIPT_VERSION=test C_CYAN='' C_RESET='' C_YELLOW='' C_GREEN='' C_RED='' C_MAGENTA=''
 cprintf() { printf "$@"; }; menu_item() { :; }; draw_divider() { :; }; read() { choice=0; }
 systemctl() { echo "ActiveState=$reply"; return "$rc"; }
 reply=inactive rc=1
 (main_menu) > menu; grep -q '安装不完整' menu
-printf '1.25.0\n' > "$VERSION_FILE"; touch "$SYSTEMD_SERVICE_FILE" "$CONFIG_PATH"
-(main_menu) > menu; grep -q '状态未知' menu
+printf '1.24.0\n' > "$VERSION_FILE"; touch "$SYSTEMD_SERVICE_FILE" "$CONFIG_PATH"
+printf '#!/bin/sh\necho shadowsocks 1.25.0\n' > "$BINARY_PATH"; chmod 755 "$BINARY_PATH"
+(main_menu) > menu; grep -q 'v1.25.0 (状态未知)' menu
 rc=0; (main_menu) > menu; grep -q '已停止' menu
 reply=active; (main_menu) > menu; grep -q '运行中' menu
 ''')

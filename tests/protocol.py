@@ -18,6 +18,22 @@ class Tests(unittest.TestCase):
    p=pathlib.Path(d)/'fixture.sh';p.write_text(SETUP+'\n'+'\n'.join(extract(n) for n in names)+'\n'+body)
    o=subprocess.run(['bash',str(p)],cwd=d,text=True,capture_output=True,timeout=15)
   self.assertEqual(o.returncode,0,o.stdout+o.stderr);return o
+ def test_update_uses_binary_not_version_file(self):
+  self.run_shell(['do_update','installed_version','validate_version'],r'''
+get_latest_version() { printf 1.25.0; }
+install_flow() { printf '%s' "$5" > selected; }
+printf '#!/bin/bash\necho "shadowsocks $ACTUAL"\n' > "$BINARY_PATH"; chmod 755 "$BINARY_PATH"
+printf '1.24.0\n' > "$VERSION_FILE"; export ACTUAL=1.26.0
+do_update; [[ ! -e selected ]] || exit 81
+printf '1.26.0\n' > "$VERSION_FILE"; ACTUAL=1.25.0-rc.1
+do_update; [[ $(<selected) == 1.25.0 ]] || exit 82
+rm selected "$VERSION_FILE"; do_update; [[ $(<selected) == 1.25.0 ]] || exit 83
+rm selected; ACTUAL=bad
+if (do_update); then exit 84; fi
+mv "$BINARY_PATH" actual; ln -s actual "$BINARY_PATH"; ACTUAL=1.24.0
+if (do_update); then exit 85; fi
+[[ ! -e selected ]]
+''')
  def test_help_and_argument_errors_never_reach_mutators(self):
   for args,code in [('--help',0),('-h',0),('--help extra',2),('--uninstall extra',2),('--unknown',2),('--port',2),('--password',2),('--method',2),('--port 8388',2)]:
    with self.subTest(args=args):

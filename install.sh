@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本 v26.12.18
+# Shadowsocks Rust 2022 安装管理脚本 v26.12.22
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.12.18"
+readonly SCRIPT_VERSION="26.12.22"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -40,6 +40,7 @@ readonly C_MAGENTA=$'\033[95m'
 
 # --- 临时目录和失败恢复 ---
 TMP_DIR=""
+RELEASE_DIR=""
 
 init_temp_dir() {
     TMP_DIR=$(mktemp -d -t ss-rust.XXXXXX) ||
@@ -145,6 +146,9 @@ restore_install_state() {
 
 on_exit() {
     local status=$?
+    if [[ -n ${RELEASE_DIR:-} ]]; then
+        rm -rf -- "$RELEASE_DIR" || warn "无法清理下载目录: $RELEASE_DIR"
+    fi
     if [[ $status -ne 0 && "$BACKUP_ACTIVE" == true && "$INSTALL_COMMITTED" != true ]]; then
         warn "操作失败，正在恢复原有安装..."
         : > "${TMP_DIR}/KEEP" || { warn "无法标记恢复材料: $TMP_DIR"; return 1; }
@@ -697,15 +701,15 @@ get_latest_version() {
 }
 
 prepare_download() {
-    local version="$1" arch="$2" extract_dir
+    local version="$1" arch="$2"
     PREPARED_BINARY=""
-    extract_dir=$(mktemp -d "${TMP_DIR}/release.XXXXXX") || error "创建下载目录失败。"
+    RELEASE_DIR=$(mktemp -d "${TMP_DIR}/release.XXXXXX") || error "创建下载目录失败。"
     local download_url="https://github.com/shadowsocks/shadowsocks-rust/releases/download/v${version}/shadowsocks-v${version}.${arch}.tar.xz"
-    local download_path="${extract_dir}/ss-rust.tar.xz"
-    local checksum_path="${extract_dir}/ss-rust.tar.xz.sha256"
+    local download_path="${RELEASE_DIR}/ss-rust.tar.xz"
+    local checksum_path="${RELEASE_DIR}/ss-rust.tar.xz.sha256"
 
     info "正在下载 shadowsocks-rust v${version}..."
-    
+
     if ! download_file "$download_path" "$download_url"; then
         error "下载失败，请检查网络连接或稍后重试。"
     fi
@@ -731,17 +735,17 @@ prepare_download() {
     fi
 
     info "正在解压并验证程序..."
-    if ! tar -xf "$download_path" -C "$extract_dir" ssserver; then
+    if ! tar -xf "$download_path" -C "$RELEASE_DIR" ssserver; then
         error "文件解压失败，可能下载文件已损坏。"
     fi
-    if [[ ! -f "${extract_dir}/ssserver" || -L "${extract_dir}/ssserver" ]]; then
+    if [[ ! -f "${RELEASE_DIR}/ssserver" || -L "${RELEASE_DIR}/ssserver" ]]; then
         error "解压后未找到 ssserver 普通文件。"
     fi
     local actual_version
-    chmod 755 "${extract_dir}/ssserver" || error "设置程序权限失败。"
-    actual_version=$("${extract_dir}/ssserver" --version) || error "下载的程序无法运行。"
+    chmod 755 "${RELEASE_DIR}/ssserver" || error "设置程序权限失败。"
+    actual_version=$("${RELEASE_DIR}/ssserver" --version) || error "下载的程序无法运行。"
     [[ "$actual_version" == "shadowsocks $version" ]] || error "下载的程序版本不符。"
-    PREPARED_BINARY="${extract_dir}/ssserver"
+    PREPARED_BINARY="${RELEASE_DIR}/ssserver"
 }
 
 download_and_install() {
@@ -1149,7 +1153,7 @@ install_flow() {
     check_dependencies "$os_type" || error "检查依赖失败。"
     if [[ "$configure" == false ]]; then
         config_line=$(load_config) || return 1
-        IFS=$'\t' read -r current_port current_password current_method <<< "$config_line"
+        IFS=$'\t' read -r current_port current_password current_method _ <<< "$config_line"
         validate_existing_config_values "$current_port" "$current_password" "$current_method"
         if [[ "$new_unit" == true ]]; then check_service_port "$current_port" true; fi
     else
@@ -1235,15 +1239,19 @@ do_install() {
     ( view_config ) || warn "安装已完成，但无法显示配置；可稍后从菜单查看。"
 }
 
-do_update() {
-    if [[ ! -f "$BINARY_PATH" ]]; then
-        error "shadowsocks-rust 未安装。请先执行安装。"
-    fi
+installed_version() {
+    local output version
+    [[ -f $BINARY_PATH && -x $BINARY_PATH && ! -L $BINARY_PATH ]] || return 1
+    output=$("$BINARY_PATH" --version) || return 1
+    [[ $output == 'shadowsocks '* ]] || return 1
+    version=${output#shadowsocks }
+    validate_version "$version"
+    printf '%s' "$version"
+}
 
+do_update() {
     local current_version latest_version
-    [[ -f "$VERSION_FILE" && -s "$VERSION_FILE" ]] || error "版本文件缺失、为空或不是普通文件，无法执行更新。"
-    current_version=$(<"$VERSION_FILE") || error "读取版本文件失败。"
-    validate_version "$current_version"
+    current_version=$(installed_version) || error "无法确认已安装程序的实际版本，已停止更新。"
     latest_version=$(get_latest_version) || error "获取版本失败。"
 
     if [[ "$current_version" == "$latest_version" ]]; then
@@ -1280,7 +1288,11 @@ do_uninstall() {
 
 load_config() {
     [[ -f "$CONFIG_PATH" ]] || error "找不到配置文件，请先执行安装。"
-    jq -ser 'if length != 1 then error("expected one config") else .[0] end | if type == "object" and (.server_port|type)=="number" and (.server_port|floor)==.server_port and (.password|type)=="string" and (.method|type)=="string" then [.server_port, .password, .method] | @tsv else error("invalid config") end' "$CONFIG_PATH" 2>/dev/null ||
+    jq -ser 'if length != 1 then error("expected one config") else .[0] end |
+        if type == "object" and (.server_port|type)=="number" and (.server_port|floor)==.server_port and
+           (.password|type)=="string" and (.method|type)=="string" then
+            [.server_port, .password, .method, (.ipv6_only == true), (.server // "")] | @tsv
+        else error("invalid config") end' "$CONFIG_PATH" 2>/dev/null ||
         error "配置文件格式错误，无法读取必要信息。"
 }
 
@@ -1288,7 +1300,7 @@ do_modify_config() {
     info "加载当前配置..."
     local current_port current_password current_method new_port new_password config_line
     config_line=$(load_config) || return 1
-    IFS=$'\t' read -r current_port current_password current_method <<< "$config_line"
+    IFS=$'\t' read -r current_port current_password current_method _ <<< "$config_line"
     validate_existing_config_values "$current_port" "$current_password" "$current_method"
 
     info "当前配置："
@@ -1342,17 +1354,8 @@ do_modify_config() {
 }
 
 generate_ss_url() {
-    local ip_address="$1"
-    local port="$2"
-    local password="$3"
-    local method="$4"
-    local node_name="$5"
-    local encoded_method encoded_password encoded_name
-    encoded_method=$(printf '%s' "$method" | jq -sRr @uri) || return 1
-    encoded_password=$(printf '%s' "$password" | jq -sRr @uri) || return 1
-    encoded_name=$(printf '%s' "$node_name" | jq -sRr @uri) || return 1
-    printf 'ss://%s:%s@%s:%s#%s\n' \
-        "$encoded_method" "$encoded_password" "$ip_address" "$port" "$encoded_name"
+    printf '%s' "$3" | jq -sRr --arg host "$1" --arg port "$2" --arg method "$4" --arg name "$5" '
+        "ss://\($method | @uri):\(. | @uri)@\($host):\($port)#\($name | @uri)"'
 }
 
 # shellcheck disable=SC2120
@@ -1360,14 +1363,12 @@ view_config() {
     local ip_address="${1:-}"
     local port password method node_name ss_link config_line listen_address ipv6_only only=dual
     config_line=$(load_config) || return 1
-    IFS=$'\t' read -r port password method <<< "$config_line"
+    IFS=$'\t' read -r port password method ipv6_only listen_address <<< "$config_line"
     validate_existing_config_values "$port" "$password" "$method"
-    node_name="$(hostname)-ss2022"
+    node_name=$(hostname) || return 1
+    node_name+=-ss2022
 
     # 全零 IPv6 通配地址在未指定 ipv6_only 时支持双栈。
-    local listener
-    listener=$(jq -r '[(.ipv6_only == true), (.server // "")] | @tsv' "$CONFIG_PATH") || return 1
-    IFS=$'\t' read -r ipv6_only listen_address <<< "$listener"
     if validate_ipv4 "$listen_address"; then
         only=4
     elif [[ $ipv6_only == true || ( $listen_address == *:* && ${listen_address//[0:]/} != '' ) ]]; then
@@ -1420,8 +1421,7 @@ main_menu() {
         draw_divider
 
         local status_info version active
-        if [[ -f $BINARY_PATH && -f $SYSTEMD_SERVICE_FILE && -f $CONFIG_PATH && -f $VERSION_FILE ]] &&
-           version=$(<"$VERSION_FILE") && [[ -n $version ]]; then
+        if [[ -f $SYSTEMD_SERVICE_FILE && -f $CONFIG_PATH ]] && version=$(installed_version 2>/dev/null); then
             if ! active=$(service_active_state); then
                 status_info="${C_YELLOW}v${version} (状态未知)${C_RESET}"
             elif [[ $active == true ]]; then
