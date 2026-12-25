@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本 v26.12.22
+# Shadowsocks Rust 2022 安装管理脚本 v26.12.25
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.12.22"
+readonly SCRIPT_VERSION="26.12.25"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -1321,6 +1321,8 @@ do_modify_config() {
         return
     fi
 
+    # 在补装依赖和备份前拒绝不支持的低端口，写入前仍复核服务身份。
+    if [[ $new_port != "$current_port" ]]; then check_service_port "$new_port"; fi
     # 旧版安装可能尚未安装 ACL 工具；自定义权限不需要迁移。
     if { ! command -v getfacl >/dev/null || ! command -v setfacl >/dev/null; } &&
        [[ $(stat -c '%u:%g:%a:%h' "$CONFIG_PATH") == 0:0:644:1 ]]; then

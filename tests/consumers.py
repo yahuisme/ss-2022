@@ -30,7 +30,7 @@ check_port_available() { printf '%s\n' "$*" >> "$PWD/ports"; }
         names = ['prompt_method', 'prompt_password', 'prompt_port', 'protect_config', 'write_config', 'validate_port', 'get_key_bytes',
                  'decode_base64', 'validate_password',
                  'validate_existing_password', 'validate_existing_config_values',
-                 'load_config', 'do_modify_config']
+                 'load_config', 'do_modify_config', 'check_service_port']
         self.run_shell(names, r'''
 key=AAAAAAAAAAAAAAAAAAAAAA==
 method=$(prompt_method <<< '1')
@@ -64,6 +64,21 @@ cp "$CONFIG_PATH" unchanged
 do_modify_config
 cmp unchanged "$CONFIG_PATH"
 [[ ! -e wrongly-started && $(cat ports) = 65535 ]]
+''')
+
+    def test_modify_low_port_checks_unit_before_backup(self):
+        self.run_shell(['do_modify_config', 'check_service_port'], r'''
+mkdir "$INSTALL_DIR"; touch "$SYSTEMD_SERVICE_FILE" "$CONFIG_PATH"
+load_config() { printf '8388\tkey\tmethod\n'; }
+validate_existing_config_values() { :; }
+prompt_method() { echo method; }; prompt_password() { echo key; }; prompt_port() { echo 443; }
+systemctl() { case $1 in show) echo "User=$account";; --version) echo 'systemd 219';; *) exit 99;; esac; }
+backup_install_state() { touch backup; exit 42; }
+account=nobody
+if (do_modify_config) 2>err; then exit 80; fi
+[[ ! -e backup ]] && grep -q '1024-65535' err || exit 81
+account=root
+if (do_modify_config); then exit 82; else [[ $? == 42 && -e backup ]]; fi
 ''')
 
     def test_state_query_control_and_partial_output_failure(self):
