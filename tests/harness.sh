@@ -111,7 +111,7 @@ read() {
   case "$dest" in
    choice) reply=y;; keep_choice) reply=n;; method_choice) reply=1;;
    port|new_port)
-    if [[ $CASE = interactive_invalid_* ]]; then reply=8390
+    if [[ $CASE = interactive_invalid_* || $CASE = interactive_repair ]]; then reply=8390
     elif [[ ! -e "$RUN/retried" ]]; then touch "$RUN/retried"; reply=8391; else reply=8388; fi;;
    password_input|new_password_input)
     if [[ $CASE = interactive_cancel ]]; then return 1; fi
@@ -152,7 +152,7 @@ case "$CASE" in
  ( trap 'on_exit' EXIT; install_flow true 8388 AAAAAAAAAAAAAAAAAAAAAA== "$DEFAULT_ENCRYPTION_METHOD" 2.0.0 ) || true ;;
  stopped_update|older_latest)
  ( trap 'on_exit' EXIT; do_update ) || true ;;
-keep_invalid_config|interactive_*)
+keep_invalid_config|keep_missing_server|interactive_*)
  ( trap 'on_exit' EXIT; do_install ) || true ;;
 dangling_dropin|invalid_version_path)
  ( trap 'on_exit' EXIT; install_flow false '' '' "$DEFAULT_ENCRYPTION_METHOD" 2.0.0 ) || true ;;

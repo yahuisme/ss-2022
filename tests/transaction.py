@@ -5,11 +5,13 @@ TEMP=tempfile.TemporaryDirectory(prefix='ss2022-transaction-')
 ROOT=Path(TEMP.name)
 os.environ['SS_TEST_ROOT']=str(ROOT)
 shutil.copyfile(HERE/'harness.sh',ROOT/'harness.sh')
-config={'server_port':8388,'password':'AAAAAAAAAAAAAAAAAAAAAA==','method':'2022-blake3-aes-128-gcm','custom':{'keep':True}}
+config={'server':'::','server_port':8388,'password':'AAAAAAAAAAAAAAAAAAAAAA==','method':'2022-blake3-aes-128-gcm','custom':{'keep':True}}
 CASES=[]
 def run(case, fresh=False, active=True, dropin=False, orphan=False, version='1.0.0'):
+ if not CASES:
+  subprocess.run([sys.executable,str(HERE/'build_harness.py')],check=True,stdout=subprocess.DEVNULL)
+  subprocess.run(['bash','-n',str(ROOT/'actual-functions.sh')],check=True)
  CASES.append(case)
- subprocess.run(['python3',str(HERE/'build_harness.py')],check=True,stdout=subprocess.DEVNULL)
  r=ROOT/'runs'/case
  if r.exists(): shutil.rmtree(r)
  for d in ['tmp','bin','system']: (r/d).mkdir(parents=True,exist_ok=True)
@@ -29,9 +31,13 @@ def run(case, fresh=False, active=True, dropin=False, orphan=False, version='1.0
   unit=r/'system/ss-rust.service'; unit.rename(r/'system/custom.service'); unit.symlink_to('custom.service')
  if case=='modify_restart_failure':
   (r/'before-inodes').write_text(json.dumps({p:(r/p).stat().st_ino for p in ('bin/ss-rust','config/ver.txt','system/ss-rust.service')}))
- if case=='keep_invalid_config':
-  (r/'config/config.json').write_text('{}\n{}\n')
- if case.startswith('interactive_invalid_'):
+ if case in ('keep_missing_server','interactive_invalid_server'):
+  c.write_text(json.dumps({k:v for k,v in config.items() if k!='server'}))
+ elif case=='interactive_repair':
+  c.write_text(json.dumps({'server':'::','custom':config['custom']}))
+ elif case=='keep_invalid_config':
+  c.write_text('{}\n{}\n')
+ elif case.startswith('interactive_invalid_'):
   c.write_text({'empty':'', 'broken':'{', 'multiple':'{}\n{}', 'array':'[]'}[case.split('_')[-1]])
  if case=='dangling_dropin':
   (r/'system/ss-rust.service.d').symlink_to('absent')
@@ -60,11 +66,13 @@ def legacy_access():
    assert c.parent.stat().st_mode & 0o777 == 0o710
 
 def interactive_install():
- for kind in ('empty','broken','multiple','array'):
+ for kind in ('empty','broken','multiple','array','server'):
   r,p=run('interactive_invalid_'+kind)
   assert (r/'active').exists() and not (r/'systemctl.log').exists(),kind
   assert '配置文件格式错误' in p.stderr and not (r/'tmp/old-config').exists(),kind
   assert not (r/'actions.log').exists() and (r/'bin/ss-rust').read_text()=='OLD_BINARY\n',kind
+ r,p=run('interactive_repair')
+ assert '安装完成' in p.stderr and json.loads((r/'config/config.json').read_text())==dict(config,server_port=8390),p.stderr
  for case in ('interactive_cancel','interactive_success','interactive_race'):
   r,p=run(case)
   assert 'prompt after stop' not in p.stderr and (r/'active').exists(),p.stderr
@@ -192,7 +200,8 @@ def refuses_unsafe_install_baseline(case, diagnostic):
  assert not (r/'systemctl.log').exists(),(case,p.stderr)
 
 def refuses_keep_invalid_config():
- refuses_unsafe_install_baseline('keep_invalid_config','配置文件格式错误')
+ for case in ('keep_invalid_config','keep_missing_server'):
+  refuses_unsafe_install_baseline(case,'配置文件格式错误')
 
 def refuses_dangling_dropin():
  refuses_unsafe_install_baseline('dangling_dropin','残留的 systemd drop-in')

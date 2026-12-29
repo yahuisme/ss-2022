@@ -249,10 +249,23 @@ if (check_port_available 8388); then printf 'parser failure passed as free\n' >&
    self.run_shell(['validate_ipv4','validate_ipv6'],f"if validate_ipv6 '{ip}'; then {'true' if good else 'exit 80'}; else {'exit 80' if good else 'true'}; fi")
  def test_load_requires_single_object(self):
   import json
-  cfg=json.dumps({'server_port':8388,'password':base64.b64encode(bytes(16)).decode(),'method':'2022-blake3-aes-128-gcm'})
+  cfg=json.dumps({'server':'::','server_port':8388,'password':base64.b64encode(bytes(16)).decode(),'method':'2022-blake3-aes-128-gcm'})
   for value in [cfg+'\n'+cfg,'', '[]',cfg+'\nnull']:
    self.run_shell(['load_config'],f"mkdir -p \"$INSTALL_DIR\"; printf '%s' '{value}' > \"$CONFIG_PATH\"; if (load_config); then exit 80; fi")
   self.run_shell(['load_config'],f"mkdir -p \"$INSTALL_DIR\"; printf '%s' '{cfg}' > \"$CONFIG_PATH\"; load_config")
+ def test_retained_server_fields(self):
+  import json
+  base={'server':'::','server_port':8388,'method':'2022-blake3-aes-128-gcm','password':base64.b64encode(bytes(16)).decode()}
+  for mode in ('tcp_only','udp_only','tcp_and_udp',None):
+   cfg=json.dumps(base|dict(mode=mode,timeout=0,ipv6_only=False,fast_open=True,no_delay=None))
+   self.run_shell(['load_config'],f"mkdir -p \"$INSTALL_DIR\"; printf '%s' '{cfg}' > \"$CONFIG_PATH\"; load_config")
+  for field,value in [('server',''),('server',False),('server',None),('ipv6_only','true'),
+                      ('mode','tcp'),('mode',False),('timeout',-1),('no_delay',1),('fast_open','false')]:
+   with self.subTest(field=field,value=value):
+    cfg=json.dumps(base|{field:value})
+    self.run_shell(['load_config'],f"""mkdir -p "$INSTALL_DIR"; printf '%s' '{cfg}' > "$CONFIG_PATH"
+if (load_config); then exit 80; fi
+""")
  def test_ipv4_only_listener_does_not_export_ipv6_link(self):
   for listener in ('0.0.0.0', '192.0.2.10'):
    with self.subTest(listener=listener):

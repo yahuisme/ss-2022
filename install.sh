@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本 v26.12.25
+# Shadowsocks Rust 2022 安装管理脚本 v26.12.29
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.12.25"
+readonly SCRIPT_VERSION="26.12.29"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -1161,9 +1161,7 @@ install_flow() {
         if [[ -z $port ]]; then
             # 重配仍会合并旧配置中的其他字段；无法合并时不能停掉运行中的服务。
             if [[ -f $CONFIG_PATH || -L $CONFIG_PATH ]]; then
-                current_port=$(jq -ser 'if length == 1 and (.[0] | type == "object") then
-                    (.[0].server_port | numbers) // "" else error("invalid config") end' "$CONFIG_PATH" 2>/dev/null) ||
-                    error "配置文件格式错误，无法合并，请先检查 $CONFIG_PATH。"
+                current_port=$(load_config reconfigure) || return 1
                 if [[ ! -f $SYSTEMD_SERVICE_FILE ]] || ! systemctl is-active --quiet ss-rust; then current_port=""; fi
             fi
             method=$(prompt_method) || exit $?
@@ -1288,10 +1286,18 @@ do_uninstall() {
 
 load_config() {
     [[ -f "$CONFIG_PATH" ]] || error "找不到配置文件，请先执行安装。"
-    jq -ser 'if length != 1 then error("expected one config") else .[0] end |
-        if type == "object" and (.server_port|type)=="number" and (.server_port|floor)==.server_port and
-           (.password|type)=="string" and (.method|type)=="string" then
-            [.server_port, .password, .method, (.ipv6_only == true), (.server // "")] | @tsv
+    # 重配只替换端口、密钥和算法；停服前也要检查仍将沿用的监听配置。
+    jq -ser --arg action "${1:-read}" '
+        if length != 1 then error("expected one config") else .[0] end |
+        if type != "object" or (.server|type) != "string" or .server == "" or
+           any(.ipv6_only, .fast_open, .no_delay; . != null and type != "boolean") or
+           (.mode != null and .mode != "tcp_only" and .mode != "udp_only" and .mode != "tcp_and_udp") or
+           (.timeout != null and (.timeout|type != "number" or . < 0 or floor != .)) then
+            error("invalid listener")
+        elif $action == "reconfigure" then (.server_port | numbers) // ""
+        elif (.server_port|type)=="number" and (.server_port|floor)==.server_port and
+             (.password|type)=="string" and (.method|type)=="string" then
+            [.server_port, .password, .method, (.ipv6_only == true), .server] | @tsv
         else error("invalid config") end' "$CONFIG_PATH" 2>/dev/null ||
         error "配置文件格式错误，无法读取必要信息。"
 }
