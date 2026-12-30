@@ -1,6 +1,6 @@
 # Shadowsocks 2022 一键安装脚本
 
-版本：`v26.12.29`
+版本：`v26.12.31`
 
 使用 shadowsocks-rust 部署 Shadowsocks 2022。适用于 Debian、Ubuntu 或 CentOS，支持 `x86_64`、`aarch64` 和 `armv7l`。
 

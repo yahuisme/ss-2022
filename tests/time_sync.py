@@ -42,22 +42,27 @@ systemctl() {
  else printf 'LoadState=not-found\nId=%s.service\n' "$unit"; fi ;;
  is-active) unit="${!#}"; [[ "$FAIL" != active-query ]] || return 1
    [[ "$FAIL" != inactive && " $ACTIVE " == *" $unit "* ]] || return 3 ;;
- is-enabled) unit="${!#}"; [[ " $ENABLED " == *" $unit "* ]] ;;
+ is-enabled) unit="${!#}"
+   if [[ " $ENABLED " == *" $unit "* ]]; then printf 'enabled\n'
+   else printf 'disabled\n'; return 1; fi ;;
  enable) unit="${!#}"; [[ "$FAIL" != enable ]] || return 1; [[ "$*" != *--now* || "$OS_TYPE" != centos ]] ;;
  start) unit="${!#}"; [[ "$FAIL" != start ]] || return 1; ACTIVE="$ACTIVE $unit" ;;
  *) printf 'UNEXPECTED SERVICE CALL\n'; exit 99 ;;
  esac
 }
-chronyc() { printf 'CHRONYC %s\n' "$*"; [[ "$FAIL" != sync ]]; }
+chronyc() {
+ printf 'CHRONYC %s\n' "$*" >&2
+ [[ "$FAIL" != sync && ( "$FAIL" != delayed || "$2" != 1 ) ]]
+}
 timedatectl() {
  printf 'TIMEDATECTL %s\n' "$*" >&2
  [[ "$FAIL" != query ]] || return 1
  if [[ "$OS_TYPE" == centos && "$1" == show ]]; then return 1; fi
  if [[ "$OS_TYPE" == centos ]]; then printf 'NTP synchronized: yes\n'
- elif [[ "$FAIL" == sync ]]; then printf 'NTPSynchronized=no\n'
+ elif [[ "$FAIL" == sync || ( "$FAIL" == delayed && ! -f $TMPDIR/tick ) ]]; then printf 'NTPSynchronized=no\n'
  else printf 'NTPSynchronized=yes\n'; fi
 }
-sleep() { :; }
+sleep() { echo SLEEP; : > "$TMPDIR/tick"; }
 ( enable_time_sync ) || exit $?
 '''
             env = dict(os.environ, LOADED=loaded, ACTIVE=active, ENABLED=enabled,
@@ -134,8 +139,41 @@ main_menu
                 p = self.run_sync(loaded, active, enabled, os_type=os_type)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertNotIn('PACKAGE', p.stdout)
-                self.assertIn('enable ' + expected, p.stderr)
+                self.assertEqual('SYSTEMCTL enable ' + expected in p.stderr, not enabled)
+                self.assertEqual('SYSTEMCTL start ' + expected in p.stderr, not active)
                 self.assertIn('SUCCESS', p.stdout)
+
+    def test_running_enabled_service_needs_no_changes(self):
+        for unit in ('systemd-timesyncd', 'chrony', 'ntp'):
+            with self.subTest(unit=unit):
+                p = self.run_sync(unit, unit, unit)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertNotIn('SYSTEMCTL enable ', p.stderr)
+                self.assertNotIn('SYSTEMCTL start ', p.stderr)
+                self.assertNotIn('PACKAGE', p.stdout)
+                self.assertNotIn('60 秒', p.stdout)
+                self.assertNotIn('SLEEP', p.stdout)
+                if unit == 'chrony':
+                    self.assertIn('CHRONYC waitsync 1 1 0 1', p.stderr)
+                    self.assertNotIn('waitsync 60', p.stderr)
+                self.assertIn('SUCCESS', p.stdout)
+
+    def test_running_service_waits_only_if_unsynchronized(self):
+        for unit in ('systemd-timesyncd', 'chrony'):
+            for failure in ('delayed', 'sync'):
+                with self.subTest(unit=unit, failure=failure):
+                    p = self.run_sync(unit, unit, unit, fail=failure)
+                    self.assertEqual(p.returncode, 0 if failure == 'delayed' else 1, p.stdout + p.stderr)
+                    self.assertEqual(p.stdout.count('60 秒'), 1)
+                    self.assertNotIn('SYSTEMCTL enable ', p.stderr)
+                    self.assertNotIn('SYSTEMCTL start ', p.stderr)
+                    if unit == 'chrony':
+                        self.assertIn('CHRONYC waitsync 60 1 0 1', p.stderr)
+                    else:
+                        self.assertEqual(p.stdout.count('SLEEP'), 1 if failure == 'delayed' else 59)
+                    if failure == 'sync':
+                        self.assertIn('时间尚未同步', p.stdout)
+                        self.assertNotIn('SUCCESS', p.stdout)
 
     def test_centos_installs_chronyd(self):
         p = self.run_sync(os_type='centos')
@@ -197,7 +235,7 @@ main --port 8388 --password AAAAAAAAAAAAAAAAAAAAAA==
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn('PACKAGE debian chrony', p.stdout)
         self.assertIn('enable chrony', p.stderr)
-        self.assertIn('CHRONYC waitsync 60 1 0 1', p.stdout)
+        self.assertIn('CHRONYC waitsync 1 1 0 1', p.stderr)
         self.assertIn('SUCCESS', p.stdout)
 
 

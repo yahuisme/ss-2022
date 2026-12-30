@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2155
 
-# Shadowsocks Rust 2022 安装管理脚本 v26.12.29
+# Shadowsocks Rust 2022 安装管理脚本 v26.12.31
 # 安装、更新、卸载、配置和 systemd 服务管理。
 
 set -euo pipefail
 
 # --- 脚本配置与变量 ---
-readonly SCRIPT_VERSION="26.12.29"
+readonly SCRIPT_VERSION="26.12.31"
 readonly INSTALL_DIR="/etc/ss-rust"
 readonly BINARY_PATH="/usr/local/bin/ss-rust"
 readonly CONFIG_PATH="${INSTALL_DIR}/config.json"
@@ -515,7 +515,8 @@ detect_os() {
 # 复用已有时间服务；缺省安装 chrony，不覆盖发行版或云厂商的时间源配置。
 enable_time_sync() {
     check_systemd
-    local os_type unit candidate state id line seen attempt synchronized=false
+    local os_type unit candidate state id line seen attempt running=false
+    local wait_message="正在等待时间同步，最多约 60 秒..."
     local -a available=()
     os_type=$(detect_os) || error "检测系统失败。"
     for candidate in chrony chronyd systemd-timesyncd ntp ntpd ntpsec; do
@@ -541,6 +542,7 @@ enable_time_sync() {
         if systemctl is-active --quiet "$candidate"; then
             [[ -z "$unit" ]] || error "多个时间同步服务正在运行，请先处理冲突。"
             unit="$candidate"
+            running=true
         elif [[ $? -ne 3 ]]; then
             error "读取时间同步服务运行状态失败: $candidate"
         fi
@@ -559,15 +561,22 @@ enable_time_sync() {
         install_dependencies "$os_type" chrony || error "安装 chrony 失败。"
         if [[ "$os_type" == centos ]]; then unit=chronyd; else unit=chrony; fi
     fi
-    info "正在开启自动时间同步: $unit"
-    systemctl enable "$unit" || error "开启自动时间同步失败。"
-    systemctl start "$unit" || error "启动时间同步服务失败。"
-    systemctl is-active --quiet "$unit" || error "时间同步服务未运行。"
-    info "正在等待时间同步，最多约 60 秒..."
+    # is-enabled 对临时启用的服务也会返回成功，需确认已持久启用。
+    if ! state=$(systemctl is-enabled "$unit" 2>/dev/null) || [[ $state != enabled ]]; then
+        info "正在开启自动时间同步: $unit"
+        systemctl enable "$unit" || error "开启自动时间同步失败。"
+    fi
+    if [[ $running == false ]]; then
+        systemctl start "$unit" || error "启动时间同步服务失败。"
+        systemctl is-active --quiet "$unit" || error "时间同步服务未运行。"
+    fi
     case "$unit" in
         chrony|chronyd)
             command -v chronyc >/dev/null 2>&1 || error "未找到 chronyc，无法核验同步结果。"
-            chronyc waitsync 60 1 0 1 || error "时间尚未同步，请检查时间源及出站 UDP 123 后重试。"
+            if ! chronyc waitsync 1 1 0 1 >/dev/null; then
+                info "$wait_message"
+                chronyc waitsync 60 1 0 1 || error "时间尚未同步，请检查时间源及出站 UDP 123 后重试。"
+            fi
             ;;
         *)
             for ((attempt=0; attempt<60; attempt++)); do
@@ -576,12 +585,12 @@ enable_time_sync() {
                     state=$(LC_ALL=C timedatectl status 2>/dev/null) || error "读取时间同步结果失败。"
                 fi
                 if [[ "$state" == NTPSynchronized=yes || "$state" =~ NTP[[:space:]]synchronized:[[:space:]]+yes ]]; then
-                    synchronized=true
                     break
                 fi
-                sleep 1
+                if (( attempt == 0 )); then info "$wait_message"; fi
+                if (( attempt < 59 )); then sleep 1; fi
             done
-            [[ "$synchronized" == true ]] || error "时间尚未同步，请检查时间源及出站 UDP 123 后重试。"
+            (( attempt < 60 )) || error "时间尚未同步，请检查时间源及出站 UDP 123 后重试。"
             ;;
     esac
     success "自动时间同步已开启，系统时间已同步。"
