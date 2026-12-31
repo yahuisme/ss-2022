@@ -35,7 +35,8 @@ systemctl() {
  printf 'SYSTEMCTL %s\n' "$*" >&2
  local unit="$2"
  case "$1" in
- show) if [[ " $LOADED " == *" $unit "* ]]; then
+ show) if [[ "$FAIL" == partial-show && "$unit" == chrony ]]; then printf 'Id=chrony.service\n'; return 0; fi
+   if [[ " $LOADED " == *" $unit "* ]]; then
    [[ "$unit" != chronyd || "$OS_TYPE" == centos ]] || unit=chrony
    [[ "$unit" != ntpsec ]] || unit=ntp
    printf 'LoadState=loaded\nId=%s.service\n' "$unit"
@@ -43,9 +44,16 @@ systemctl() {
  is-active) unit="${!#}"; [[ "$FAIL" != active-query ]] || return 1
    [[ "$FAIL" != inactive && " $ACTIVE " == *" $unit "* ]] || return 3 ;;
  is-enabled) unit="${!#}"
+   if [[ -f "$TMPDIR/enabled-$unit" ]]; then printf 'enabled\n'; return 0; fi
+   case "$FAIL" in
+     enabled-query) return 1 ;;
+     partial-query) printf 'enabled\n'; return 1 ;;
+     transient) printf 'enabled-runtime\n'; return 0 ;;
+   esac
    if [[ " $ENABLED " == *" $unit "* ]]; then printf 'enabled\n'
    else printf 'disabled\n'; return 1; fi ;;
- enable) unit="${!#}"; [[ "$FAIL" != enable ]] || return 1; [[ "$*" != *--now* || "$OS_TYPE" != centos ]] ;;
+ enable) unit="${!#}"; [[ "$FAIL" != enable ]] || return 1; [[ "$*" != *--now* || "$OS_TYPE" != centos ]] || return 1
+   [[ "$FAIL" == enable-noop ]] || touch "$TMPDIR/enabled-$unit" ;;
  start) unit="${!#}"; [[ "$FAIL" != start ]] || return 1; ACTIVE="$ACTIVE $unit" ;;
  *) printf 'UNEXPECTED SERVICE CALL\n'; exit 99 ;;
  esac
@@ -134,6 +142,7 @@ main_menu
             ('chronyd', 'chronyd', '', 'chronyd', 'centos'),
             ('ntpd', 'ntpd', '', 'ntpd', 'centos'),
             ('ntp ntpsec', 'ntp', '', 'ntp', 'debian'),
+            ('openntpd', 'openntpd', 'openntpd', 'openntpd', 'debian'),
         ]:
             with self.subTest(unit=expected, active=active):
                 p = self.run_sync(loaded, active, enabled, os_type=os_type)
@@ -195,9 +204,27 @@ main_menu
         self.assertNotIn('SYSTEMCTL enable ', p.stderr)
         self.assertNotIn('SYSTEMCTL start ', p.stderr)
 
+    def test_uncertain_state_must_not_change_time_provider(self):
+        for failure in ('partial-show', 'enabled-query', 'partial-query'):
+            for active in ('', 'chrony'):
+                with self.subTest(failure=failure, active=active):
+                    p = self.run_sync('chrony', active, fail=failure)
+                    self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertIn('读取时间同步服务', p.stdout)
+                    self.assertNotIn('SYSTEMCTL enable ', p.stderr)
+                    self.assertNotIn('SYSTEMCTL start ', p.stderr)
+                    self.assertNotIn('PACKAGE', p.stdout)
+                    self.assertNotIn('SUCCESS', p.stdout)
+
+    def test_runtime_only_needs_persistent_enable(self):
+        p = self.run_sync('chrony', 'chrony', fail='transient')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('SYSTEMCTL enable chrony', p.stderr)
+        self.assertNotIn('SYSTEMCTL start ', p.stderr)
+
     def test_failures_never_claim_success(self):
         for loaded, active, failure in [
-            ('', '', 'package'), ('chrony', '', 'enable'),
+            ('', '', 'package'), ('chrony', '', 'enable'), ('chrony', '', 'enable-noop'),
             ('chrony', '', 'start'), ('chrony', '', 'inactive'), ('chrony', 'chrony', 'sync'),
             ('systemd-timesyncd', '', 'sync'), ('systemd-timesyncd', '', 'query'),
         ]:

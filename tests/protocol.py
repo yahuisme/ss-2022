@@ -236,6 +236,12 @@ if (check_port_available 8388); then {'true' if good else 'exit 80'}; else {'exi
   for which in ['ss','netstat']:
    stub='ss() { printf "LISTEN 0 128 *:8388 *:*\\n"; }; netstat() { return 0; }' if which=='ss' else 'ss() { return 1; }; netstat() { printf "tcp 0 0 :::8388 :::* LISTEN\\n"; }'
    self.run_shell(['check_port_available'],stub+'\nif (check_port_available 8388); then exit 80; fi')
+ def test_invalid_stored_key_does_not_recommend_blocked_edit(self):
+  p=self.run_shell(['validate_existing_password'],r'''
+if (validate_existing_password 'invalid!' 16); then exit 80; fi
+''')
+  self.assertIn('重新配置',p.stderr)
+  self.assertNotIn('选项 4',p.stderr)
  def test_netstat_parser_failure_is_not_a_free_port(self):
   self.run_shell(['check_port_available'],r'''
 ss() { return 1; }

@@ -392,7 +392,7 @@ validate_existing_password() {
     # 仅检查字符集与解码长度；不要求 4 的倍数长度（无 padding 的标准 base64 合法；
     # base64url 字符 -_ 非法，上游 STANDARD 字母表与下方正则均拒绝）
     if [[ ! "$password" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]; then
-        error "配置中的密码不是有效的 Base64 字符串，请使用选项 4 重新设置密码。"
+        error "配置中的密码不是有效的 Base64 字符串，请先备份，再通过选项 1 重装并选择重新配置。"
     fi
     # Normalize only optional padding, then reuse strict decoding and pad-bit checks.
     local unpadded="${password%%=*}" normalized
@@ -515,22 +515,26 @@ detect_os() {
 # 复用已有时间服务；缺省安装 chrony，不覆盖发行版或云厂商的时间源配置。
 enable_time_sync() {
     check_systemd
-    local os_type unit candidate state id line seen attempt running=false
+    local os_type unit candidate state id line load_state attempt running=false enabled=false
     local wait_message="正在等待时间同步，最多约 60 秒..."
     local -a available=()
     os_type=$(detect_os) || error "检测系统失败。"
-    for candidate in chrony chronyd systemd-timesyncd ntp ntpd ntpsec; do
+    for candidate in chrony chronyd systemd-timesyncd ntp ntpd ntpsec openntpd; do
         state=$(systemctl show "$candidate" --property=LoadState --property=Id 2>/dev/null) ||
             error "读取时间同步服务状态失败: $candidate"
         id=""
-        seen=false
+        load_state=""
         while IFS= read -r line; do
             case "$line" in
                 Id=*) id=${line#Id=}; id=${id%.service} ;;
-                LoadState=loaded) seen=true ;;
+                LoadState=*) load_state=${line#LoadState=} ;;
             esac
         done <<< "$state"
-        [[ "$seen" == true ]] || continue
+        case "$load_state" in
+            not-found|masked) continue ;;
+            loaded) ;;
+            *) error "读取时间同步服务状态失败: $candidate" ;;
+        esac
         [[ -n "$id" ]] || error "无法识别时间同步服务: $candidate"
         for unit in "${available[@]}"; do
             [[ "$unit" != "$id" ]] || { id=""; break; }
@@ -547,24 +551,34 @@ enable_time_sync() {
             error "读取时间同步服务运行状态失败: $candidate"
         fi
     done
-    if [[ -z "$unit" ]]; then
-        for candidate in "${available[@]}"; do
-            if systemctl is-enabled --quiet "$candidate"; then
-                unit="$candidate"
-                break
-            fi
-        done
-        unit=${unit:-${available[0]:-}}
-    fi
-    if [[ -z "$unit" ]]; then
+    if [[ -n "$unit" ]]; then
+        available=("$unit")
+    elif (( ${#available[@]} == 0 )); then
         info "正在安装 chrony 时间同步服务..."
         install_dependencies "$os_type" chrony || error "安装 chrony 失败。"
-        if [[ "$os_type" == centos ]]; then unit=chronyd; else unit=chrony; fi
+        if [[ "$os_type" == centos ]]; then available=(chronyd); else available=(chrony); fi
     fi
-    # is-enabled 对临时启用的服务也会返回成功，需确认已持久启用。
-    if ! state=$(systemctl is-enabled "$unit" 2>/dev/null) || [[ $state != enabled ]]; then
+    # 优先复用运行中的服务，否则选择已启用的服务。查询失败不等于未启用。
+    for candidate in "${available[@]}"; do
+        if state=$(systemctl is-enabled "$candidate" 2>/dev/null); then
+            case "$state" in
+                enabled) enabled=true ;;
+                enabled-runtime) ;;
+                *) error "读取时间同步服务自启状态异常: $candidate ($state)" ;;
+            esac
+            unit="$candidate"
+            break
+        elif [[ $? -ne 1 || $state != disabled ]]; then
+            error "读取时间同步服务自启状态失败: $candidate"
+        fi
+    done
+    unit=${unit:-${available[0]}}
+    if [[ $enabled == false ]]; then
         info "正在开启自动时间同步: $unit"
         systemctl enable "$unit" || error "开启自动时间同步失败。"
+        if ! state=$(systemctl is-enabled "$unit" 2>/dev/null) || [[ $state != enabled ]]; then
+            error "无法确认时间同步服务已持久启用: $unit"
+        fi
     fi
     if [[ $running == false ]]; then
         systemctl start "$unit" || error "启动时间同步服务失败。"
